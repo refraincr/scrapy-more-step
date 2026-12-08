@@ -11,8 +11,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 
 from .heimao import SOURCE, FetchHtml, Notice, SiteError, fetch_html, read_notices, read_project_names
-
-KEYWORD_FILE = Path(__file__).resolve().parent.parent / "关键字.md"
+from .keywords import default_keywords
 
 
 @dataclass(frozen=True)
@@ -21,6 +20,7 @@ class CollectionSettings:
     end_date: date
     max_pages: int
     output_directory: Path
+    keywords: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if self.start_date > self.end_date:
@@ -44,11 +44,8 @@ def run_collection(
 ) -> CollectionResult:
     """The same entry point is used by the desktop and by fixed-input tests."""
     settings.output_directory.mkdir(parents=True, exist_ok=True)
-    keywords = tuple(
-        word.strip().casefold()
-        for word in KEYWORD_FILE.read_text(encoding="utf-8-sig").split("、")
-        if word.strip()
-    )
+    configured_keywords = default_keywords() if settings.keywords is None else settings.keywords
+    keywords = tuple(word.strip().casefold() for word in configured_keywords if word.strip())
     rows: list[tuple[Notice, str | None]] = []
     seen: set[tuple[str, str, str | None]] = set()
     projects_by_link: dict[str, tuple[str, ...]] = {}

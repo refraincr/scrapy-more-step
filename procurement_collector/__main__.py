@@ -10,6 +10,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from .collection import CollectionResult, CollectionSettings, run_collection
 from .heimao import SOURCE
+from .keywords import load_keywords, save_keywords
 
 
 class CollectorWindow(ttk.Frame):
@@ -20,6 +21,8 @@ class CollectorWindow(ttk.Frame):
         self.rowconfigure(4, weight=1)
         self.events: Queue[str | CollectionResult | Exception] = Queue()
         self.result: Path | None = None
+        local_app_data = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+        self.keywords_path = local_app_data / "procurement-notice-collector" / "keywords.txt"
         today = date.today()
         self.source = tk.BooleanVar(value=True)
         self.max_pages = tk.StringVar(value="10")
@@ -64,6 +67,7 @@ class CollectorWindow(ttk.Frame):
         self.start_button.pack(side="left")
         self.open_button = ttk.Button(actions, text="打开结果", command=self._open_result, state="disabled")
         self.open_button.pack(side="left", padx=8)
+        ttk.Button(actions, text="关键词设置", command=self._edit_keywords).pack(side="left")
 
         log = ttk.LabelFrame(self, text="运行日志", padding=10)
         log.grid(row=4, column=0, sticky="nsew")
@@ -83,6 +87,45 @@ class CollectorWindow(ttk.Frame):
         )
         if selected:
             self.output_directory.set(selected)
+
+    def _edit_keywords(self) -> None:
+        try:
+            keywords = load_keywords(self.keywords_path)
+        except (OSError, UnicodeError) as error:
+            messagebox.showerror("关键词设置", f"无法读取关键词：{error}", parent=self)
+            return
+
+        window = tk.Toplevel(self)
+        window.title("关键词设置")
+        window.transient(self.winfo_toplevel())
+        window.columnconfigure(0, weight=1)
+        window.rowconfigure(1, weight=1)
+        ttk.Label(window, text="每行一个关键词。留空时，采集不会匹配任何公告。").grid(
+            row=0, column=0, columnspan=2, sticky="w", padx=12, pady=(12, 8)
+        )
+        editor = tk.Text(window, height=13, width=38, wrap="word", undo=True, font=("Microsoft YaHei UI", 10))
+        editor.grid(row=1, column=0, sticky="nsew", padx=(12, 0))
+        scroll = ttk.Scrollbar(window, command=editor.yview)
+        scroll.grid(row=1, column=1, sticky="ns", padx=(0, 12))
+        editor.configure(yscrollcommand=scroll.set)
+        editor.insert("1.0", "\n".join(keywords))
+        editor.edit_reset()
+
+        def save() -> None:
+            try:
+                save_keywords(self.keywords_path, editor.get("1.0", "end-1c"))
+            except (OSError, UnicodeError) as error:
+                messagebox.showerror("关键词设置", f"无法保存关键词：{error}", parent=window)
+                return
+            window.destroy()
+
+        buttons = ttk.Frame(window)
+        buttons.grid(row=2, column=0, columnspan=2, sticky="e", padx=12, pady=12)
+        ttk.Button(buttons, text="保存", command=save).pack(side="left", padx=(0, 8))
+        ttk.Button(buttons, text="取消", command=window.destroy).pack(side="left")
+        window.bind("<Escape>", lambda event: window.destroy())
+        window.grab_set()
+        editor.focus_set()
 
     def _start(self) -> None:
         if not self.source.get():
@@ -104,7 +147,12 @@ class CollectorWindow(ttk.Frame):
             messagebox.showerror("采集设置", "请选择输出文件夹。", parent=self)
             return
         try:
-            settings = CollectionSettings(start, end, max_pages, Path(output).expanduser())
+            keywords = load_keywords(self.keywords_path)
+        except (OSError, UnicodeError) as error:
+            messagebox.showerror("关键词设置", f"无法读取关键词：{error}", parent=self)
+            return
+        try:
+            settings = CollectionSettings(start, end, max_pages, Path(output).expanduser(), keywords=keywords)
         except (ValueError, RuntimeError) as error:
             messagebox.showerror("采集设置", str(error), parent=self)
             return
