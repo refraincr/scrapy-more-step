@@ -29,7 +29,7 @@ def listing(link: str, title: str, published: str, category: str) -> str:
 
 
 class CollectionTest(TestCase):
-    def test_exports_keyword_match_from_heima_search(self) -> None:
+    def test_exports_keyword_match_from_heimao_search(self) -> None:
         pages = {
             SEARCH: search_page(listing(ORIGINAL, "机房改造采购公告", "2026-12-07", "采购公告")),
             ORIGINAL: '<div class="Content"><p>一、项目名称：<span>机房改造</span></p></div>',
@@ -76,8 +76,9 @@ class CollectionTest(TestCase):
                 '<a href="search_3.jspx?q=%E6%99%AF%E5%BE%B7%E9%95%87">下一页</a>',
             ),
             ORIGINAL: (
-                '<div class="Content"><p>一、项目名称：<b>视频</b><u>监控</u></p>'
-                '<p>采购项目名称：能源托管</p><p>项目名称：视频监控</p>'
+                '<div class="Content"><table><tr><td><p>一、项目名称：<b>视频</b><u>监控</u></p>'
+                '<div><span>采购项目名称：</span>\n<span>能源托管</span><br>项目编号：2026-1208</div>'
+                '<p>项目名称：视频监控</p></td></tr></table>'
                 '<p>项目名称：办公桌椅</p></div>'
             ),
             correction: '<div class="Content"><table><tr><th>采购项目名称</th>'
@@ -106,3 +107,23 @@ class CollectionTest(TestCase):
             finally:
                 workbook.close()
         self.assertIn("黑猫电子招采 · 景德镇 · 第 2 页（最多 2 页）", messages)
+
+    def test_malformed_listing_keeps_other_notices_and_reports_incomplete_collection(self) -> None:
+        pages = {
+            SEARCH: search_page(
+                '<li><a href="/fwcggg/invalid.jhtml">网络设备采购公告</a></li>'
+                + listing(ORIGINAL, "网络改造采购公告", "2026-12-08", "采购公告")
+            ),
+            ORIGINAL: '<div class="Content"><p>网络改造</p></div>',
+        }
+        messages: list[str] = []
+        with TemporaryDirectory() as directory:
+            result = run_collection(
+                CollectionSettings(date(2026, 12, 8), date(2026, 12, 8), 1, Path(directory)),
+                report=messages.append,
+                fetch=pages.__getitem__,
+            )
+            self.assertFalse(result.complete)
+            self.assertEqual(result.row_count, 1)
+            self.assertTrue(result.workbook.is_file())
+        self.assertTrue(any("发布时间" in message for message in messages))

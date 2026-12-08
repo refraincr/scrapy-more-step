@@ -10,7 +10,7 @@ from uuid import uuid4
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 
-from .heima import SOURCE, FetchHtml, Notice, SiteError, fetch_html, read_notices, read_project_names
+from .heimao import SOURCE, FetchHtml, Notice, SiteError, fetch_html, read_notices, read_project_names
 
 KEYWORD_FILE = Path(__file__).resolve().parent.parent / "关键字.md"
 
@@ -55,6 +55,10 @@ def run_collection(
     complete = True
     try:
         for notice in read_notices(fetch, settings.max_pages, report):
+            if isinstance(notice, SiteError):
+                report(f"{SOURCE} · 已跳过一条公告 · {notice}")
+                complete = False
+                continue
             if not settings.start_date <= notice.published <= settings.end_date:
                 continue
             if notice.link not in projects_by_link:

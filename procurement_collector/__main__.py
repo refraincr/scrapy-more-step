@@ -9,7 +9,7 @@ from threading import Thread
 from tkinter import filedialog, messagebox, ttk
 
 from .collection import CollectionResult, CollectionSettings, run_collection
-from .heima import SOURCE
+from .heimao import SOURCE
 
 
 class CollectorWindow(ttk.Frame):
