@@ -88,11 +88,16 @@ class CollectorWindow(ttk.Frame):
         if selected:
             self.output_directory.set(selected)
 
-    def _edit_keywords(self) -> None:
+    def _load_keywords(self) -> tuple[str, ...] | None:
         try:
-            keywords = load_keywords(self.keywords_path)
+            return load_keywords(self.keywords_path)
         except (OSError, UnicodeError) as error:
             messagebox.showerror("关键词设置", f"无法读取关键词：{error}", parent=self)
+            return None
+
+    def _edit_keywords(self) -> None:
+        keywords = self._load_keywords()
+        if keywords is None:
             return
 
         window = tk.Toplevel(self)
@@ -146,10 +151,8 @@ class CollectorWindow(ttk.Frame):
         if not output:
             messagebox.showerror("采集设置", "请选择输出文件夹。", parent=self)
             return
-        try:
-            keywords = load_keywords(self.keywords_path)
-        except (OSError, UnicodeError) as error:
-            messagebox.showerror("关键词设置", f"无法读取关键词：{error}", parent=self)
+        keywords = self._load_keywords()
+        if keywords is None:
             return
         try:
             settings = CollectionSettings(start, end, max_pages, Path(output).expanduser(), keywords=keywords)

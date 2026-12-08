@@ -11,7 +11,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 
 from .heimao import SOURCE, FetchHtml, Notice, SiteError, fetch_html, read_notices, read_project_names
-from .keywords import default_keywords
+from .keywords import default_keywords, trim_keywords
 
 
 @dataclass(frozen=True)
@@ -44,8 +44,8 @@ def run_collection(
 ) -> CollectionResult:
     """The same entry point is used by the desktop and by fixed-input tests."""
     settings.output_directory.mkdir(parents=True, exist_ok=True)
-    configured_keywords = default_keywords() if settings.keywords is None else settings.keywords
-    keywords = tuple(word.strip().casefold() for word in configured_keywords if word.strip())
+    configured_keywords = default_keywords() if settings.keywords is None else trim_keywords(settings.keywords)
+    keywords = tuple(word.casefold() for word in configured_keywords)
     rows: list[tuple[Notice, str | None]] = []
     seen: set[tuple[str, str, str | None]] = set()
     projects_by_link: dict[str, tuple[str, ...]] = {}

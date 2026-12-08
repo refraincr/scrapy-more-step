@@ -1,14 +1,19 @@
 """Load the bundled keywords and persist edits for the Windows user."""
 
+from collections.abc import Iterable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 DEFAULT_KEYWORD_FILE = Path(__file__).resolve().parent.parent / "关键字.md"
 
 
+def trim_keywords(words: Iterable[str]) -> tuple[str, ...]:
+    return tuple(word for value in words if (word := value.strip()))
+
+
 def default_keywords() -> tuple[str, ...]:
     text = DEFAULT_KEYWORD_FILE.read_text(encoding="utf-8-sig")
-    return tuple(word.strip() for word in text.split("、") if word.strip())
+    return trim_keywords(text.split("、"))
 
 
 def load_keywords(path: Path) -> tuple[str, ...]:
@@ -16,7 +21,7 @@ def load_keywords(path: Path) -> tuple[str, ...]:
         text = path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         return default_keywords()
-    return tuple(line.strip() for line in text.splitlines() if line.strip())
+    return trim_keywords(text.splitlines())
 
 
 def save_keywords(path: Path, text: str) -> None:
