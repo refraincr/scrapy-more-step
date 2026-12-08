@@ -1,5 +1,7 @@
 """Start the Windows desktop interface."""
 
+from __future__ import annotations
+
 import os
 import tkinter as tk
 from datetime import date, timedelta
@@ -9,8 +11,10 @@ from threading import Thread
 from tkinter import filedialog, messagebox, ttk
 
 from .collection import CollectionResult, CollectionSettings, run_collection
+from .credentials import forget_model_credential, load_saved_model, save_model_credential
 from .heimao import SOURCE
 from .keywords import load_keywords, save_keywords
+from .model import ModelSettings
 
 
 class CollectorWindow(ttk.Frame):
@@ -30,6 +34,9 @@ class CollectorWindow(ttk.Frame):
         self.end_date = tk.StringVar(value=today.isoformat())
         self.output_directory = tk.StringVar(value=str(Path.home() / "Documents" / "公告采集"))
         self.status = tk.StringVar(value="就绪")
+        self.model_enabled = tk.BooleanVar(value=True)
+        self.model_settings = ModelSettings()
+        self.remember_model_key = False
 
         ttk.Label(self, text="数智与设备采购公告采集", font=("Microsoft YaHei UI", 17, "bold")).grid(
             row=0, column=0, sticky="w", pady=(0, 14)
@@ -68,6 +75,8 @@ class CollectorWindow(ttk.Frame):
         self.open_button = ttk.Button(actions, text="打开结果", command=self._open_result, state="disabled")
         self.open_button.pack(side="left", padx=8)
         ttk.Button(actions, text="关键词设置", command=self._edit_keywords).pack(side="left")
+        ttk.Checkbutton(actions, text="模型精筛", variable=self.model_enabled).pack(side="left", padx=(14, 8))
+        ttk.Button(actions, text="模型设置", command=self._edit_model).pack(side="left")
 
         log = ttk.LabelFrame(self, text="运行日志", padding=10)
         log.grid(row=4, column=0, sticky="nsew")
@@ -78,6 +87,14 @@ class CollectorWindow(ttk.Frame):
         scroll = ttk.Scrollbar(log, command=self.log.yview)
         scroll.grid(row=0, column=1, sticky="ns")
         self.log.configure(yscrollcommand=scroll.set)
+        try:
+            saved_model = load_saved_model()
+        except (OSError, ValueError) as error:
+            self._log(f"无法读取 Windows 凭据管理器中的模型设置：{error}")
+        else:
+            if saved_model is not None:
+                self.model_settings = saved_model
+                self.remember_model_key = True
 
     def _choose_directory(self) -> None:
         current = Path(self.output_directory.get()).expanduser()
@@ -87,6 +104,55 @@ class CollectorWindow(ttk.Frame):
         )
         if selected:
             self.output_directory.set(selected)
+
+    def _edit_model(self) -> None:
+        window = tk.Toplevel(self)
+        window.title("模型设置")
+        window.transient(self.winfo_toplevel())
+        panel = ttk.Frame(window, padding=16)
+        panel.grid(sticky="nsew")
+        window.columnconfigure(0, weight=1)
+        panel.columnconfigure(1, weight=1)
+        base_url = tk.StringVar(window, value=self.model_settings.base_url)
+        model = tk.StringVar(window, value=self.model_settings.model_name)
+        key = tk.StringVar(window, value=self.model_settings.api_key)
+        remember = tk.BooleanVar(window, value=self.remember_model_key)
+
+        for row, (label, variable, mask) in enumerate((
+            ("服务地址", base_url, ""), ("模型名称", model, ""), ("API 密钥", key, "•"),
+        )):
+            ttk.Label(panel, text=label).grid(row=row, column=0, sticky="w", pady=4)
+            ttk.Entry(panel, textvariable=variable, show=mask, width=53).grid(
+                row=row, column=1, sticky="ew", padx=(10, 0), pady=4,
+            )
+        ttk.Checkbutton(panel, text="将密钥保存到 Windows 凭据管理器", variable=remember).grid(
+            row=3, column=1, sticky="w", pady=(6, 0),
+        )
+        ttk.Label(panel, text="取消勾选后，密钥仅用于当前会话。").grid(row=4, column=1, sticky="w")
+
+        def save() -> None:
+            try:
+                settings = ModelSettings(base_url.get().strip(), model.get().strip(), key.get().strip())
+                if remember.get():
+                    if not settings.api_key:
+                        raise ValueError("请输入 API 密钥，再保存到 Windows 凭据管理器。")
+                    save_model_credential(settings)
+                elif self.remember_model_key:
+                    forget_model_credential()
+            except (OSError, ValueError) as error:
+                messagebox.showerror("模型设置", str(error), parent=window)
+                return
+            self.model_settings = settings
+            self.remember_model_key = remember.get()
+            window.destroy()
+
+        buttons = ttk.Frame(panel)
+        buttons.grid(row=5, column=1, sticky="e", pady=(12, 0))
+        ttk.Button(buttons, text="取消", command=window.destroy).pack(side="left", padx=(0, 8))
+        ttk.Button(buttons, text="保存", command=save).pack(side="left")
+        window.bind("<Escape>", lambda event: window.destroy())
+        window.grab_set()
+        window.focus_set()
 
     def _load_keywords(self) -> tuple[str, ...] | None:
         try:
@@ -155,7 +221,11 @@ class CollectorWindow(ttk.Frame):
         if keywords is None:
             return
         try:
-            settings = CollectionSettings(start, end, max_pages, Path(output).expanduser(), keywords=keywords)
+            settings = CollectionSettings(
+                start, end, max_pages, Path(output).expanduser(),
+                keywords=keywords,
+                model=self.model_settings if self.model_enabled.get() else None,
+            )
         except (ValueError, RuntimeError) as error:
             messagebox.showerror("采集设置", str(error), parent=self)
             return
@@ -167,6 +237,8 @@ class CollectorWindow(ttk.Frame):
         self.log.configure(state="normal")
         self.log.delete("1.0", "end")
         self.log.configure(state="disabled")
+        if settings.model is not None and not settings.model.api_key:
+            self._log("尚未设置模型密钥，初筛命中将进入「待复核」。")
         Thread(target=self._collect, args=(settings,), daemon=True).start()
         self.after(100, self._poll)
 

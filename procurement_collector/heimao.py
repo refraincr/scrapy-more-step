@@ -1,4 +1,4 @@
-"""Read the public 黑猫 electronic procurement search and notice pages."""
+"""Read the public 黑猫 electronic procurement search results."""
 
 import re
 from collections.abc import Callable, Iterator
@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlencode, urljoin, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 from bs4 import BeautifulSoup
-from bs4.element import NavigableString, Tag
+from bs4.element import Tag
 
 SOURCE = "黑猫电子招采"
 QUERY = "景德镇"
@@ -18,9 +18,6 @@ SEARCH_URL = f"https://{HOST}/search.jspx?{urlencode({'q': QUERY})}"
 
 FetchHtml = Callable[[str], str]
 PUBLICATION_DATE = re.compile(r"发布时间\s*[：:]\s*(\d{4}-\d{2}-\d{2})")
-PROJECT_LABEL = r"(?:(?:[一二三四五六七八九十]+|\d+)[、.．]\s*)?(?:采购)?项目名称"
-PROJECT_NAME = re.compile(rf"{PROJECT_LABEL}\s*[：:]\s*(.+)")
-PROJECT_CELL = re.compile(rf"{PROJECT_LABEL}\s*[：:]?")
 
 
 class SiteError(Exception):
@@ -73,34 +70,6 @@ def _parse_notice(row: Tag, page_url: str) -> Notice:
         category_link.get_text(" ", strip=True),
         _site_link(page_url, str(title_link["href"])),
     )
-
-
-def read_project_names(fetch: FetchHtml, url: str) -> tuple[str, ...]:
-    content = _load(fetch, url).select_one(".Content")
-    if content is None:
-        raise SiteError(f"未找到黑猫公告详情：{url}")
-    table_names = []
-    for cell in content.select("td, th"):
-        if PROJECT_CELL.fullmatch(cell.get_text().strip()):
-            value_cell = cell.find_next_sibling(["td", "th"])
-            if value_cell and (name := value_cell.get_text().strip()):
-                table_names.append(name)
-
-    # Preserve inline markup in names while keeping adjacent fields on separate lines.
-    for node in content.find_all(string=True):
-        if type(node) is NavigableString:
-            node.replace_with(re.sub(r"\s+", " ", str(node)))
-    for block in content.select("div, p, li, td, th"):
-        block.insert_before("\n")
-        block.insert_after("\n")
-    for line_break in content.find_all("br"):
-        line_break.replace_with("\n")
-    names = [
-        match[1].strip()
-        for line in content.get_text().splitlines()
-        if (match := PROJECT_NAME.fullmatch(line.strip()))
-    ]
-    return tuple(dict.fromkeys(names + table_names))
 
 
 def read_notices(
