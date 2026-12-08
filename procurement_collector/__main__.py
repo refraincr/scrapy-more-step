@@ -1,0 +1,171 @@
+"""Start the Windows desktop interface."""
+
+import os
+import tkinter as tk
+from datetime import date, timedelta
+from pathlib import Path
+from queue import Empty, Queue
+from threading import Thread
+from tkinter import filedialog, messagebox, ttk
+
+from .collection import CollectionResult, CollectionSettings, run_collection
+from .heima import SOURCE
+
+
+class CollectorWindow(ttk.Frame):
+    def __init__(self, root: tk.Tk) -> None:
+        super().__init__(root, padding=18)
+        self.pack(fill="both", expand=True)
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(4, weight=1)
+        self.events: Queue[str | CollectionResult | Exception] = Queue()
+        self.result: Path | None = None
+        today = date.today()
+        self.source = tk.BooleanVar(value=True)
+        self.max_pages = tk.StringVar(value="10")
+        self.start_date = tk.StringVar(value=(today - timedelta(days=29)).isoformat())
+        self.end_date = tk.StringVar(value=today.isoformat())
+        self.output_directory = tk.StringVar(value=str(Path.home() / "Documents" / "公告采集"))
+        self.status = tk.StringVar(value="就绪")
+
+        ttk.Label(self, text="数智与设备采购公告采集", font=("Microsoft YaHei UI", 17, "bold")).grid(
+            row=0, column=0, sticky="w", pady=(0, 14)
+        )
+        ttk.Label(self, textvariable=self.status).grid(row=0, column=0, sticky="e", pady=(0, 14))
+
+        sources = ttk.LabelFrame(self, text="公告来源", padding=12)
+        sources.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+        sources.columnconfigure(0, weight=1)
+        ttk.Checkbutton(sources, text=SOURCE, variable=self.source).grid(row=0, column=0, sticky="w")
+        ttk.Label(sources, text="最多页数").grid(row=0, column=1, padx=(0, 8))
+        ttk.Spinbox(sources, from_=1, to=float("inf"), textvariable=self.max_pages, width=8).grid(
+            row=0, column=2
+        )
+
+        settings = ttk.LabelFrame(self, text="日期和输出", padding=12)
+        settings.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        settings.columnconfigure(4, weight=1)
+        ttk.Label(settings, text="开始日期").grid(row=0, column=0, sticky="w")
+        ttk.Entry(settings, textvariable=self.start_date, width=13).grid(row=0, column=1, padx=8)
+        ttk.Label(settings, text="结束日期").grid(row=0, column=2, sticky="w")
+        ttk.Entry(settings, textvariable=self.end_date, width=13).grid(row=0, column=3, padx=8)
+        ttk.Label(settings, text="YYYY-MM-DD").grid(row=0, column=4, sticky="w")
+        ttk.Label(settings, text="输出文件夹").grid(row=1, column=0, sticky="w", pady=(10, 0))
+        ttk.Entry(settings, textvariable=self.output_directory).grid(
+            row=1, column=1, columnspan=4, sticky="ew", padx=8, pady=(10, 0)
+        )
+        ttk.Button(settings, text="选择文件夹…", command=self._choose_directory).grid(
+            row=1, column=5, pady=(10, 0)
+        )
+
+        actions = ttk.Frame(self)
+        actions.grid(row=3, column=0, sticky="w", pady=(0, 10))
+        self.start_button = ttk.Button(actions, text="开始采集", command=self._start)
+        self.start_button.pack(side="left")
+        self.open_button = ttk.Button(actions, text="打开结果", command=self._open_result, state="disabled")
+        self.open_button.pack(side="left", padx=8)
+
+        log = ttk.LabelFrame(self, text="运行日志", padding=10)
+        log.grid(row=4, column=0, sticky="nsew")
+        log.rowconfigure(0, weight=1)
+        log.columnconfigure(0, weight=1)
+        self.log = tk.Text(log, height=10, width=52, state="disabled", wrap="word")
+        self.log.grid(row=0, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(log, command=self.log.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.log.configure(yscrollcommand=scroll.set)
+
+    def _choose_directory(self) -> None:
+        current = Path(self.output_directory.get()).expanduser()
+        selected = filedialog.askdirectory(
+            parent=self.winfo_toplevel(),
+            initialdir=str(current if current.is_dir() else Path.home()),
+        )
+        if selected:
+            self.output_directory.set(selected)
+
+    def _start(self) -> None:
+        if not self.source.get():
+            messagebox.showerror("采集设置", "请选择公告来源。", parent=self)
+            return
+        try:
+            start = date.fromisoformat(self.start_date.get().strip())
+            end = date.fromisoformat(self.end_date.get().strip())
+        except ValueError:
+            messagebox.showerror("采集设置", "请输入有效的开始和结束日期（YYYY-MM-DD）。", parent=self)
+            return
+        try:
+            max_pages = int(self.max_pages.get().strip())
+        except ValueError:
+            messagebox.showerror("采集设置", "最多页数必须是正整数。", parent=self)
+            return
+        output = self.output_directory.get().strip()
+        if not output:
+            messagebox.showerror("采集设置", "请选择输出文件夹。", parent=self)
+            return
+        try:
+            settings = CollectionSettings(start, end, max_pages, Path(output).expanduser())
+        except (ValueError, RuntimeError) as error:
+            messagebox.showerror("采集设置", str(error), parent=self)
+            return
+
+        self.result = None
+        self.start_button.configure(state="disabled")
+        self.open_button.configure(state="disabled")
+        self.status.set("采集中")
+        self.log.configure(state="normal")
+        self.log.delete("1.0", "end")
+        self.log.configure(state="disabled")
+        Thread(target=self._collect, args=(settings,), daemon=True).start()
+        self.after(100, self._poll)
+
+    def _collect(self, settings: CollectionSettings) -> None:
+        try:
+            self.events.put(run_collection(settings, report=self.events.put))
+        except Exception as error:
+            self.events.put(error)
+
+    def _poll(self) -> None:
+        try:
+            while True:
+                event = self.events.get_nowait()
+                if isinstance(event, str):
+                    self._log(event)
+                    continue
+                self.start_button.configure(state="normal")
+                if isinstance(event, CollectionResult):
+                    self.result = event.workbook
+                    self.status.set("完成" if event.complete else "未完成")
+                    self.open_button.configure(state="normal")
+                else:
+                    self.status.set("失败")
+                    self._log(f"采集失败：{event}")
+                return
+        except Empty:
+            self.after(100, self._poll)
+
+    def _log(self, message: str) -> None:
+        self.log.configure(state="normal")
+        self.log.insert("end", message + "\n")
+        self.log.configure(state="disabled")
+        self.log.see("end")
+
+    def _open_result(self) -> None:
+        if self.result is None:
+            return
+        try:
+            os.startfile(self.result)
+        except OSError as error:
+            messagebox.showerror("打开结果", f"无法打开 {self.result}\n{error}", parent=self)
+
+
+def main() -> None:
+    root = tk.Tk()
+    root.title("数智与设备采购公告采集")
+    root.minsize(675, 420)
+    CollectorWindow(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
