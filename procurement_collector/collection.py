@@ -3,6 +3,7 @@
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import date, datetime
+from enum import StrEnum
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -14,6 +15,12 @@ from openpyxl.worksheet.worksheet import Worksheet
 from .heimao import SOURCE, FetchHtml, Notice, SiteError, fetch_html, read_notices
 from .keywords import default_keywords, trim_keywords
 from .model import ModelError, ModelSettings, SendModelRequest, refine_title, send_request
+
+
+class ScreeningStatus(StrEnum):
+    KEYWORD_ONLY = "仅初筛"
+    MODEL_APPROVED = "模型通过"
+    NEEDS_REVIEW = "待复核"
 
 
 @dataclass(frozen=True)
@@ -74,7 +81,7 @@ def run_collection(
     except SiteError as error:
         report(f"{SOURCE} · {error}")
         complete = False
-    status = "仅初筛" if settings.model is None else "模型通过"
+    status = ScreeningStatus.KEYWORD_ONLY if settings.model is None else ScreeningStatus.MODEL_APPROVED
     output = _save_workbook(settings.output_directory, rows, status, reviews if settings.model is not None else None)
     if reviews:
         report(f"{len(reviews)} 条公告未获得模型结论，已写入「待复核」。")
@@ -83,15 +90,15 @@ def run_collection(
 
 
 def _save_workbook(
-    directory: Path, rows: list[Notice], status: str, reviews: list[tuple[Notice, str]] | None,
+    directory: Path, rows: list[Notice], status: ScreeningStatus, reviews: list[tuple[Notice, str]] | None,
 ) -> Path:
     workbook = Workbook(iso_dates=True)
     main = workbook["Sheet"]
     main.title = "采集结果"
-    _write_sheet(main, ((notice, (status,)) for notice in rows))
+    _write_sheet(main, status, ((notice, None) for notice in rows))
     if reviews is not None:
         sheet = workbook.create_sheet("待复核")
-        _write_sheet(sheet, ((notice, ("待复核", reason)) for notice, reason in reviews), review=True)
+        _write_sheet(sheet, ScreeningStatus.NEEDS_REVIEW, reviews)
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     output = directory / f"采购公告-{timestamp}-{uuid4().hex[:8]}.xlsx"
     with TemporaryDirectory(dir=directory) as temporary:
@@ -102,8 +109,9 @@ def _save_workbook(
 
 
 def _write_sheet(
-    sheet: Worksheet, rows: Iterable[tuple[Notice, tuple[str, ...]]], *, review: bool = False,
+    sheet: Worksheet, status: ScreeningStatus, rows: Iterable[tuple[Notice, str | None]],
 ) -> None:
+    review = status is ScreeningStatus.NEEDS_REVIEW
     headers: tuple[str, ...] = ("公告标题", "发布日期", "公告来源", "公告类型", "详情链接", "筛选状态")
     widths: tuple[int, ...] = (64, 14, 19, 19, 53, 14)
     if review:
@@ -116,8 +124,9 @@ def _write_sheet(
     for column, width in zip("ABCDEFG"[:len(widths)], widths, strict=True):
         sheet.column_dimensions[column].width = width
 
-    for notice, screening in rows:
-        sheet.append((notice.title, notice.published, SOURCE, notice.category, notice.link, *screening))
+    for notice, reason in rows:
+        values = (notice.title, notice.published, SOURCE, notice.category, notice.link, status.value)
+        sheet.append((*values, reason) if review else values)
         for cell in sheet[sheet.max_row]:
             if isinstance(cell.value, str):
                 cell.data_type = "s"

@@ -62,15 +62,21 @@ class ModelRefinementTest(TestCase):
         self.assertEqual(submitted, [{"title": network}, {"title": furniture}])
 
     def test_preserves_model_failures_for_review_and_continues_screening(self) -> None:
-        titles = ("机房设备采购公告", "办公设备采购公告", "实验室设备采购公告", "监控设备采购公告")
-        links = [f"https://www.hmjtztb.com/hwcg/{number}.jhtml" for number in range(100, 104)]
+        titles = (
+            "机房设备采购公告", "软件设备采购公告", "办公设备采购公告", "实验室设备采购公告",
+            "工业设备采购公告", "监控设备采购公告",
+        )
+        links = [f"https://www.hmjtztb.com/hwcg/{number}.jhtml" for number in range(100, 106)]
         notices = [listing(link, title, "2026-12-07", "采购公告") for link, title in zip(links, titles)]
         pages = {SEARCH: search_page(notices[0] + "".join(notices))}
         responses = iter((
             URLError(TimeoutError()),
+            HTTPError("https://model.invalid", 500, "Internal Server Error", Message(),
+                      BytesIO(b'{"error":{"code":"RequestTimeOut"}}')),
             HTTPError("https://model.invalid", 403, "Forbidden", Message(),
                       BytesIO(b'{"error":{"code":"AllocationQuota.FreeTierOnly"}}')),
             b'{"choices":[{"message":{"content":null}}]}',
+            b"[" * 2000 + b"]" * 2000,
             '{"choices":[{"message":{"content":"通过"}}]}'.encode(),
         ))
 
@@ -97,7 +103,9 @@ class ModelRefinementTest(TestCase):
                 self.assertEqual(review["G1"].value, "模型失败原因")
                 self.assertEqual(list(review.values)[1:], [
                     (title, published, "黑猫电子招采", "采购公告", link, "待复核", reason)
-                    for title, link, reason in zip(titles, links, ("模型请求超时", "模型额度不足", "无法解析模型回复"))
+                    for title, link, reason in zip(titles[:-1], links[:-1], (
+                        "模型请求超时", "模型请求超时", "模型额度不足", "无法解析模型回复", "无法解析模型回复",
+                    ), strict=True)
                 ])
                 self.assertEqual(review["E2"].hyperlink.target, links[0])
 
@@ -116,3 +124,26 @@ class ModelRefinementTest(TestCase):
             self.assertEqual(result.row_count, 1)
             with closing(load_workbook(result.workbook)) as workbook:
                 self.assertEqual(workbook["采集结果"]["F2"].value, "仅初筛")
+
+    def test_custom_model_without_a_complete_decision_goes_to_review(self) -> None:
+        pages = {SEARCH: search_page(listing(ORIGINAL, "监控设备采购公告", "2026-12-07", "采购公告"))}
+
+        def respond(request: Request, timeout: float) -> bytes:
+            assert isinstance(request.data, bytes)
+            body = json.loads(request.data)
+            self.assertEqual(body["model"], "glm-5.3")
+            self.assertNotIn("enable_thinking", body)
+            return '{"choices":[{"finish_reason":"length","message":{"content":"通过"}}]}'.encode()
+
+        published = date(2026, 12, 7)
+        with TemporaryDirectory() as directory:
+            settings = CollectionSettings(
+                published, published, 1, Path(directory), keywords=("监控",),
+                model=ModelSettings(model_name="glm-5.3", api_key="test-key"),
+            )
+            result = run_collection(
+                settings, report=lambda message: None, fetch=pages.__getitem__, send_model_request=respond,
+            )
+            self.assertEqual(result.row_count, 0)
+            with closing(load_workbook(result.workbook)) as workbook:
+                self.assertEqual(workbook["待复核"]["G2"].value, "模型回复被截断")

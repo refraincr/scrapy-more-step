@@ -35,6 +35,8 @@ class ModelSettings:
         if (endpoint.scheme not in ("https", "http") or not endpoint.hostname
                 or endpoint.username is not None or endpoint.query or endpoint.fragment):
             raise ValueError("请输入有效的模型服务地址。")
+        if endpoint.scheme == "http" and endpoint.hostname not in ("localhost", "127.0.0.1", "::1"):
+            raise ValueError("远程模型服务地址必须使用 HTTPS。")
         if not self.model_name.strip():
             raise ValueError("请输入模型名称。")
         if self.api_key and (not self.api_key.isascii() or not self.api_key.isprintable()):
@@ -67,7 +69,7 @@ def refine_title(title: str, settings: ModelSettings, send: SendModelRequest) ->
             {"role": "user", "content": json.dumps({"title": title}, ensure_ascii=False)},
         ],
     }
-    if urlsplit(settings.base_url).hostname == "dashscope.aliyuncs.com":
+    if settings.model_name == DEFAULT_MODEL and urlsplit(settings.base_url).hostname == "dashscope.aliyuncs.com":
         body["enable_thinking"] = False
     request = Request(
         f"{settings.base_url.rstrip('/')}/chat/completions",
@@ -88,9 +90,15 @@ def refine_title(title: str, settings: ModelSettings, send: SendModelRequest) ->
 
     try:
         response = json.loads(data)
-        content = response["choices"][0]["message"]["content"]
-    except (ValueError, KeyError, IndexError, TypeError):
+        choice = response["choices"][0]
+        content = choice["message"]["content"]
+    except (ValueError, KeyError, IndexError, TypeError, RecursionError):
         raise ModelError("无法解析模型回复") from None
+    finish_reason = choice.get("finish_reason", "stop")
+    if finish_reason == "length":
+        raise ModelError("模型回复被截断")
+    if finish_reason != "stop":
+        raise ModelError("模型回复未正常完成")
     decision = content.strip() if isinstance(content, str) else ""
     if decision == "通过":
         return True
@@ -107,10 +115,12 @@ def _http_failure(error: HTTPError) -> str:
             details = body.get("error", body) if isinstance(body, dict) else None
             if isinstance(details, dict):
                 code = details.get("code")
-        except (HTTPException, OSError, ValueError):
+        except (HTTPException, OSError, ValueError, RecursionError):
             pass
     if error.code == 402 or (isinstance(code, str) and code in QUOTA_CODES):
         return "模型额度不足"
+    if error.code in (408, 504) or code in ("RequestTimeOut", "timeout.data_inspection"):
+        return "模型请求超时"
     if error.code == 429:
         return "模型服务限流（HTTP 429）"
     return f"模型服务请求失败（HTTP {error.code}）"
