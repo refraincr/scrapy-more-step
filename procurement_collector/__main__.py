@@ -6,6 +6,7 @@ import os
 import tkinter as tk
 from collections.abc import Callable
 from datetime import date, timedelta
+from functools import partial
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Event, Thread
@@ -24,15 +25,21 @@ def _heimao_source(_start: date, _end: date, max_pages: int) -> CollectionSource
     return CollectionSource(heimao.SOURCE, lambda: heimao.read_notices(heimao.fetch_html, max_pages))
 
 
-SOURCE_BUILDERS: dict[str, Callable[[date, date, int], CollectionSource]] = {
-    heimao.SOURCE: _heimao_source,
-    xindian.SOURCE: lambda start, _end, max_pages: xindian.source(start, max_pages),
-    intermediary.SOURCE: intermediary.source,
-    jiangxi_bidding.SOURCE: jiangxi_bidding.source,
-    jiangxi_emall.SOURCE: jiangxi_emall.source,
-    ccgp.SOURCE: ccgp.source,
-    jingdezhen_sunshine.SOURCE: jingdezhen_sunshine.source,
-}
+def _source_builders(
+    *, stop: Event | None = None, report: Callable[[str], None] = print,
+) -> dict[str, Callable[[date, date, int], CollectionSource]]:
+    return {
+        heimao.SOURCE: _heimao_source,
+        xindian.SOURCE: lambda start, _end, max_pages: xindian.source(start, max_pages),
+        intermediary.SOURCE: intermediary.source,
+        jiangxi_bidding.SOURCE: jiangxi_bidding.source,
+        jiangxi_emall.SOURCE: jiangxi_emall.source,
+        ccgp.SOURCE: ccgp.source,
+        jingdezhen_sunshine.SOURCE: partial(jingdezhen_sunshine.source, stop=stop, report=report),
+    }
+
+
+SOURCE_BUILDERS = _source_builders()
 
 
 class CollectorWindow(ttk.Frame):
@@ -270,11 +277,8 @@ class CollectorWindow(ttk.Frame):
         self.log.configure(state="disabled")
         if settings.model is not None and not settings.model.api_key:
             self._log("尚未设置模型密钥，初筛命中将进入「待复核」。")
-        sources = [
-            jingdezhen_sunshine.source(start, end, limit, stop=stop, report=self.events.put)
-            if name == jingdezhen_sunshine.SOURCE else SOURCE_BUILDERS[name](start, end, limit)
-            for name, limit in page_limits.items()
-        ]
+        builders = _source_builders(stop=stop, report=self.events.put)
+        sources = [builders[name](start, end, limit) for name, limit in page_limits.items()]
         Thread(target=self._collect, args=(settings, sources, stop), daemon=True).start()
         self.after(100, self._poll)
 

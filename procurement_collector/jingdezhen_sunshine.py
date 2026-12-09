@@ -22,6 +22,7 @@ QUERY = "公告搜索"
 PUBLISHED = re.compile(r"发布日期\s*[:：]\s*(\d{4}-\d{2}-\d{2})")
 RESULT_COUNT = re.compile(r"(\d[\d,]*)\s*个相关结果")
 EMPTY_RESULTS = "无搜索结果"
+ZERO_RESULTS = re.compile(r"^\s*0\s*个相关结果\s*$")
 DETAIL_PATH = re.compile(r"/notice/\d+/?")
 METADATA_LABEL = re.compile(r"(?:地区|代理机构|采购单位|发布日期|剩余时间)\s*[:：]")
 CATEGORIES = {
@@ -62,7 +63,8 @@ def _load_page(page: Page, report: Callable[[str], None], stop: Event, url: str)
             page.goto(url, wait_until="domcontentloaded", timeout=15_000)
         except TimeoutError:
             pass  # A page that is still loading can become readable in the same tab.
-        ready = page.get_by_text(PUBLISHED).or_(page.get_by_text(EMPTY_RESULTS)).first
+        empty = page.get_by_text(EMPTY_RESULTS).or_(page.get_by_text(ZERO_RESULTS))
+        ready = page.get_by_text(PUBLISHED).or_(empty).first
         try:
             ready.wait_for(timeout=3_000)
         except TimeoutError:
@@ -96,8 +98,8 @@ def _read_notices(
     yield PageProgress(QUERY, 1, max_pages)
     previous_date: date | None = None
     descending = True
-    seen_pages: set[tuple[str, ...]] = set()
-    loaded_rows = 0
+    seen_pages: set[frozenset[str]] = set()
+    seen_links: set[str] = set()
     with open_search() as load:
         for number in range(1, max_pages + 1):
             if number > 1:
@@ -112,10 +114,11 @@ def _read_notices(
             total = int(count[1].replace(",", "")) if count else None
             if not links and EMPTY_RESULTS not in text and total != 0:
                 raise SiteError("未能识别公告搜索结果中的详情链接。")
-            page_links = tuple(link for _, link in links)
+            page_links = frozenset(link for _, link in links)
             if page_links in seen_pages:
                 raise SiteError("翻页后重复返回同一批公告。")
             seen_pages.add(page_links)
+            seen_links.update(page_links)
             for anchor, link in links:
                 try:
                     notice = _parse_notice(anchor, link)
@@ -127,12 +130,11 @@ def _read_notices(
                     descending = False
                 previous_date = notice.published
                 yield notice
-            loaded_rows += len(links)
             yield PageProgress(QUERY, number, max_pages, finished=True)
             # The documented default search orders by newest first. Check the whole page
             # before stopping so an older row cannot hide a later row on that page.
             older_page = descending and previous_date is not None and previous_date < start
-            if not links or (total is not None and loaded_rows >= total) or older_page:
+            if not links or (total is not None and len(seen_links) >= total) or older_page:
                 break
 
 
@@ -151,9 +153,6 @@ def _detail_link(tag: Tag) -> str:
 
 def _parse_notice(anchor: Tag, link: str) -> Notice:
     anchor_lines = anchor.get_text("\n", strip=True)
-    anchor_is_title = not METADATA_LABEL.search(anchor_lines) and not any(
-        tag in CATEGORIES for tag in anchor_lines.splitlines()[:-1]
-    )
     for card in (anchor, *anchor.parents):
         if not isinstance(card, Tag):
             break
@@ -163,13 +162,19 @@ def _parse_notice(anchor: Tag, link: str) -> Notice:
         published = PUBLISHED.search(text)
         if published is None:
             continue
-        header = METADATA_LABEL.split(text, maxsplit=1)[0].splitlines()
+        header = METADATA_LABEL.split(text, maxsplit=1)[0].strip()
         if not header:
             break
-        title = anchor.get_text().strip() if anchor_is_title else header[-1].strip()
-        category = next((CATEGORIES[tag] for tag in header[:-1] if tag in CATEGORIES), None)
-        if not title or category is None:
+        if header.endswith(f"\n{anchor_lines}"):
+            badges = header.removesuffix(anchor_lines).splitlines()
+            title = anchor.get_text().strip()
+        else:
+            *badges, title = header.splitlines()
+        if not title or not badges:
             continue
+        label = badges[-1]
+        # Results show the procurement method first and the notice type after it.
+        category = CATEGORIES.get(label, label)
         try:
             return Notice(title, date.fromisoformat(published[1]), category, link)
         except ValueError as error:
