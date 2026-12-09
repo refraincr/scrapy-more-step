@@ -19,6 +19,7 @@ ORIGIN = "https://www.jdzygcg.com"
 SEARCH = f"{ORIGIN}/notice/search"
 QUERY = "公告搜索"
 DETAIL_PATH = re.compile(r"/notice/\d+/?")
+DETAIL_HOSTS = frozenset(("www.jdzygcg.com", "jdzygcg.com"))
 CATEGORIES = {"采购": "采购公告", "变更": "变更公告", "结果": "结果公示"}
 WAIT_SECONDS = 120
 
@@ -46,7 +47,7 @@ def _notice(row: ReaderRow, position: int) -> Notice:
         link = urlsplit(urljoin(SEARCH, row["url"]))
     except ValueError as error:
         raise SiteError(f"{location}缺少有效详情链接。") from error
-    if f"{link.scheme}://{link.netloc}" != ORIGIN or not DETAIL_PATH.fullmatch(link.path):
+    if link.scheme != "https" or link.netloc.lower() not in DETAIL_HOSTS or not DETAIL_PATH.fullmatch(link.path):
         raise SiteError(f"{location}缺少有效详情链接。")
     label = row["category"].strip()
     if not label:
@@ -57,7 +58,7 @@ def _notice(row: ReaderRow, position: int) -> Notice:
         published = date.fromisoformat(row["day"])
     except ValueError as error:
         raise SiteError(f"{location}的发布日期无效（{row['day']}）。") from error
-    return Notice(title, published, CATEGORIES.get(label, label), f"{ORIGIN}{link.path.rstrip('/')}")
+    return Notice(title, published, CATEGORIES.get(label, label), link.geturl())
 
 
 def _wait_for_page(
@@ -122,8 +123,9 @@ def _read_notices(
                 if previous_date is not None and notice.published > previous_date:
                     descending = False
                 previous_date = notice.published
-                if notice.link not in seen_links:
-                    seen_links.add(notice.link)
+                identity = urlsplit(notice.link).path.rstrip("/")
+                if identity not in seen_links:
+                    seen_links.add(identity)
                     yield notice
             if stop.is_set():
                 return

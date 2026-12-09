@@ -47,7 +47,8 @@ class Reader:
         self.process = process
         self.stop = stop
         self.replies: Queue[str | None] = Queue()
-        Thread(target=self._receive, daemon=True).start()
+        self.receiver = Thread(target=self._receive, daemon=True)
+        self.receiver.start()
 
     def _receive(self) -> None:
         assert self.process.stdout is not None
@@ -83,10 +84,32 @@ class Reader:
             message = cast(ReaderReply, reply)
             if failure := message.get("error"):
                 raise SiteError(failure)
+            if "rows" in reply:
+                rows = reply["rows"]
+                if not isinstance(rows, list):
+                    raise SiteError("Windows UI Automation 读取组件返回的公告列表无效。")
+                message["rows"] = [_reader_row(row) for row in rows]
+            if message.get("total") is not None and type(message["total"]) is not int:
+                raise SiteError("Windows UI Automation 读取组件返回的公告总数无效。")
             return message
         if self.stop.is_set():
             return {}
         raise SiteError("Windows UI Automation 读取组件响应超时。")
+
+
+def _reader_row(row: object) -> ReaderRow:
+    fields = ("title", "day", "category", "url", "identity", "error")
+    if isinstance(row, dict) and all(isinstance(row.get(field), str) for field in fields):
+        return cast(ReaderRow, row)
+    return {
+        "title": "", "day": "", "category": "", "url": "", "identity": "",
+        "error": "Windows UI Automation 读取组件返回的公告字段无效。",
+    }
+
+
+def browser_executable() -> Path:
+    configured = os.environ.get("PROCUREMENT_SUNSHINE_BROWSER")
+    return Path(configured).expanduser() if configured else APP_DIRECTORY / "browser/chrome.exe"
 
 
 def build_reader(output: Path) -> None:
@@ -117,8 +140,7 @@ def build_reader(output: Path) -> None:
 def open_reader(url: str, *, stop: Event) -> Iterator[Request]:
     if sys.platform != "win32":
         raise SiteError("景德镇阳光采购平台采集需要 Windows UI Automation。")
-    configured = os.environ.get("PROCUREMENT_SUNSHINE_BROWSER")
-    browser_path = Path(configured).expanduser() if configured else APP_DIRECTORY / "browser/chrome.exe"
+    browser_path = browser_executable()
     if not browser_path.is_file():
         raise SiteError(
             f"找不到 Chrome for Testing（{browser_path}）。源码运行请通过 PROCUREMENT_SUNSHINE_BROWSER "
@@ -140,7 +162,7 @@ def open_reader(url: str, *, stop: Event) -> Iterator[Request]:
                 [
                     str(browser_path.resolve()), f"--user-data-dir={work / 'profile'}", "--no-first-run",
                     "--no-default-browser-check", "--force-renderer-accessibility",
-                    "--enable-features=UiaProvider", "--new-window", url,
+                    "--enable-features=UiaProvider", "--disable-backgrounding-occluded-windows", "--new-window", url,
                 ],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
@@ -151,8 +173,9 @@ def open_reader(url: str, *, stop: Event) -> Iterator[Request]:
                     encoding="utf-8", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW,
                 ) as process:
                     assert process.stdin is not None
+                    reader = Reader(process, stop)
                     try:
-                        yield Reader(process, stop).request
+                        yield reader.request
                     finally:
                         try:
                             process.stdin.close()
@@ -162,6 +185,8 @@ def open_reader(url: str, *, stop: Event) -> Iterator[Request]:
                             process.wait(timeout=3)
                         except subprocess.TimeoutExpired:
                             process.kill()
+                            process.wait(timeout=3)
+                        reader.receiver.join(timeout=1)
             finally:
                 try:
                     browser.wait(timeout=2)

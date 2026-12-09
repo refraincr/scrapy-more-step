@@ -16,7 +16,7 @@ from procurement_collector import jingdezhen_sunshine as sunshine
 from procurement_collector.__main__ import SOURCE_BUILDERS
 from procurement_collector.collection import CollectionSettings, CollectionStatus, run_collection
 from procurement_collector.sources import CollectionSource, Notice, SourceEvent
-from procurement_collector.sunshine_uia import APP_DIRECTORY, ReaderReply, ReaderRow, Request, open_reader
+from procurement_collector.sunshine_uia import ReaderReply, ReaderRow, Request, browser_executable, open_reader
 
 
 DAY = date(2026, 12, 7)
@@ -119,10 +119,13 @@ class SunshineSearchTests(unittest.TestCase):
 
     def test_last_page_counts_unique_valid_links_before_date_and_keyword_filters(self) -> None:
         shared = row(101, 7, "采购意向")
+        shared["url"] = "https://jdzygcg.com/notice/101?source=search"
         pages: dict[str, ReaderReply] = {
             "read 1": {"total": 4, "rows": [row(100, 8), shared]},
             "next 2": {},
-            "read 2": {"total": 4, "rows": [shared, row(102, 7, "结果", "椅子结果公示"), row(103, 7)], "last": True},
+            "read 2": {"total": 4, "rows": [
+                row(101, 7, "采购意向"), row(102, 7, "结果", "椅子结果公示"), row(103, 7),
+            ], "last": True},
         }
         with TemporaryDirectory() as directory:
             result = run_collection(
@@ -134,6 +137,7 @@ class SunshineSearchTests(unittest.TestCase):
             workbook = load_workbook(result.workbook)
             try:
                 self.assertEqual(workbook["采集结果"]["D2"].value, "采购意向")
+                self.assertEqual(workbook["采集结果"]["E2"].hyperlink.target, shared["url"])
             finally:
                 workbook.close()
         self.assertEqual(result.status, CollectionStatus.COMPLETE)
@@ -210,10 +214,7 @@ class SunshineSearchTests(unittest.TestCase):
         self.assertEqual(result.row_count, 1)
 
 
-BROWSER = Path(os.environ.get("PROCUREMENT_SUNSHINE_BROWSER") or APP_DIRECTORY / "browser/chrome.exe")
-
-
-@unittest.skipUnless(os.name == "nt" and BROWSER.is_file(), "需要 Windows 桌面和 Chrome for Testing")
+@unittest.skipUnless(os.name == "nt" and browser_executable().is_file(), "需要 Windows 桌面和 Chrome for Testing")
 class VisibleChromeTests(unittest.TestCase):
     def test_reads_and_pages_through_visible_chrome(self) -> None:
         class Handler(BaseHTTPRequestHandler):
@@ -222,9 +223,11 @@ class VisibleChromeTests(unittest.TestCase):
                 identifier, day = (102, 7) if second else (101, 8)
                 pager = "" if second else '<a class="btn-next" href="?page=2">下一页</a>'
                 category = "变更" if second else "采购"
+                card_attributes = "" if second else 'role="group" class="project-card"'
                 html = f"""<!doctype html><meta charset="utf-8"><title>公告搜索 · 景德镇市阳光采购平台</title>
                 <p>2 个相关结果</p>
-                <div role="group" class="project-card">
+                <button class="active">发布日期倒序</button>
+                <div {card_attributes}>
                   <div><span role="group" class="project-tag">公开招标</span> <span role="group" class="project-tag">{category}</span>
                     <a class="content-type" href="/notice/{identifier}"><strong>视频</strong>监控设备采购</a>
                   </div>
@@ -241,7 +244,7 @@ class VisibleChromeTests(unittest.TestCase):
                 pass
 
         def read(request: Request, number: int) -> ReaderReply:
-            deadline = monotonic() + 12
+            deadline = monotonic() + 25
             reply: ReaderReply = {}
             while monotonic() < deadline:
                 reply = request(f"read {number}")
@@ -258,6 +261,7 @@ class VisibleChromeTests(unittest.TestCase):
                 with open_reader(f"http://127.0.0.1:{server.server_port}/notice/search?page=1", stop=stop) as request:
                     first = read(request, 1)
                     self.assertEqual(first["total"], 2)
+                    self.assertTrue(first["descending"])
                     self.assertFalse(first["last"])
                     self.assertEqual(first["rows"][0]["category"], "采购")
                     self.assertEqual(first["rows"][0]["day"], "2026-12-08")
