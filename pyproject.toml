@@ -5,6 +5,7 @@ requires-python = ">=3.11"
 dependencies = [
     "beautifulsoup4>=4.13,<5",
     "openpyxl>=3.1,<4",
+    "playwright>=1.58,<2",
 ]
 
 [dependency-groups]

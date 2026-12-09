@@ -12,6 +12,7 @@ from threading import Event, Thread
 from tkinter import filedialog, messagebox, ttk
 
 from . import ccgp, heimao, intermediary, jiangxi_bidding, jiangxi_emall, xindian
+from . import jingdezhen_sunshine
 from .collection import CollectionResult, CollectionSettings, run_collection
 from .credentials import forget_model_credential, load_saved_model, save_model_credential
 from .keywords import load_keywords, save_keywords
@@ -30,6 +31,7 @@ SOURCE_BUILDERS: dict[str, Callable[[date, date, int], CollectionSource]] = {
     jiangxi_bidding.SOURCE: jiangxi_bidding.source,
     jiangxi_emall.SOURCE: jiangxi_emall.source,
     ccgp.SOURCE: ccgp.source,
+    jingdezhen_sunshine.SOURCE: jingdezhen_sunshine.source,
 }
 
 
@@ -268,7 +270,11 @@ class CollectorWindow(ttk.Frame):
         self.log.configure(state="disabled")
         if settings.model is not None and not settings.model.api_key:
             self._log("尚未设置模型密钥，初筛命中将进入「待复核」。")
-        sources = [SOURCE_BUILDERS[name](start, end, limit) for name, limit in page_limits.items()]
+        sources = [
+            jingdezhen_sunshine.source(start, end, limit, stop=stop, report=self.events.put)
+            if name == jingdezhen_sunshine.SOURCE else SOURCE_BUILDERS[name](start, end, limit)
+            for name, limit in page_limits.items()
+        ]
         Thread(target=self._collect, args=(settings, sources, stop), daemon=True).start()
         self.after(100, self._poll)
 
