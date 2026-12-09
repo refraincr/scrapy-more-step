@@ -16,6 +16,7 @@ from .windows_uia import Element, ReadDocument, open_window
 
 
 SOURCE = "景德镇阳光采购平台"
+CARD_CLASS = "project-card"
 ORIGIN = "https://www.jdzygcg.com"
 SEARCH = f"{ORIGIN}/notice/search"
 QUERY = "公告搜索"
@@ -48,7 +49,8 @@ def source(
 ) -> CollectionSource:
     stop = stop if stop is not None else Event()
     return CollectionSource(SOURCE, partial(
-        _read_notices, start, end, max_pages, stop, report, open_search or partial(open_window, stop=stop),
+        _read_notices, start, end, max_pages, stop, report,
+        open_search or partial(open_window, stop=stop, item_class=CARD_CLASS),
     ))
 
 
@@ -59,14 +61,17 @@ def _search_url(number: int, recent: bool) -> str:
     return f"{SEARCH}?{urlencode(params)}"
 
 
-def _matches_url(actual: str, expected: str) -> bool:
+def _matches_url(actual: str, expected: str, *, check_page: bool = True) -> bool:
     try:
         current, target = urlsplit(urljoin(SEARCH, actual)), urlsplit(expected)
     except ValueError:
         return False
-    return bool(actual) and (current.scheme, current.netloc, current.path, parse_qs(current.query)) == (
-        target.scheme, target.netloc, target.path, parse_qs(target.query),
-    )
+    if not actual or (current.scheme, current.netloc, current.path) != (target.scheme, target.netloc, target.path):
+        return False
+    query, expected_query = parse_qs(current.query), parse_qs(target.query)
+    current_page = query.pop("page", ["1"])
+    expected_page = expected_query.pop("page")
+    return query == expected_query and (not check_page or current_page == expected_page)
 
 
 def _detail_link(href: str) -> str:
@@ -86,6 +91,8 @@ def _title_link(card: Element) -> Element | None:
 def _notice(card: Element, number: int) -> Notice:
     anchor = _title_link(card)
     location = f"第 {number} 条公告"
+    if card.read_error:
+        raise SiteError(f"{location} · {card.read_error}")
     if anchor is None or not anchor.name:
         raise SiteError(f"{location}缺少标题")
     title = anchor.name
@@ -115,46 +122,65 @@ def _text(element: Element) -> str:
     return element.name or " ".join(filter(None, map(_text, element.children)))
 
 
+def _search_page(document: Element | None, expected: str, number: int) -> SearchPage:
+    if document is None:
+        raise SiteError("等待站点公告列表超时")
+    nodes = tuple(document.walk())
+    names = tuple(node.name for node in nodes)
+    if document.name == "405" or any("HTTP ERROR 405" in name for name in names):
+        raise SiteError("站点返回 HTTP 405，访问被阻断")
+    if not _matches_url(document.value, expected, check_page=False):
+        reason = f"翻页后未到达目标页码 {number}" if number > 1 else "等待站点公告列表超时"
+        raise SiteError(reason)
+
+    cards = tuple(node for node in nodes if node.has_class(CARD_CLASS))
+    count = next((match for name in names if (match := RESULT_COUNT.fullmatch(name))), None)
+    total = int(count[1].replace(",", "")) if count else None
+    if not cards and total is None and "无搜索结果" in names:
+        total = 0
+    pager = next((node for node in nodes if node.has_class("pager-box")), None)
+    controls = tuple(pager.walk()) if pager else ()
+    active = next((node for node in controls if node.has_class("number") and node.has_class("active")), None)
+    # Some paging controls update the list and active page without updating the URL.
+    at_page = active is not None and active.name == str(number) if pager else _matches_url(document.value, expected)
+    if not at_page:
+        raise SiteError(f"等待目标页码 {number} 确认超时")
+    if not cards and total != 0:
+        raise SiteError("等待站点公告列表超时")
+    button = next((node for node in controls if node.has_class("btn-next")), None)
+    last = (not cards and total == 0) or (
+        button.has_class("disabled") if button else pager is None and total == len(cards)
+    )
+    newest_first = any(node.has_class("active") and node.name in DESCENDING for node in nodes)
+    return SearchPage(cards, total, newest_first, last, button)
+
+
+def _card_identity(card: Element) -> tuple[str, ...]:
+    anchor = _title_link(card)
+    if anchor is not None and (link := _detail_link(anchor.value)):
+        return ("link", link)
+    return ("card", *(node.name for node in card.walk() if node.name))
+
+
 def _wait_for_page(
-    read: ReadDocument, number: int, recent: bool, seen_batches: set[frozenset[str]],
+    read: ReadDocument, number: int, recent: bool, seen_batches: set[frozenset[tuple[str, ...]]],
     stop: Event, report: Callable[[str], None],
 ) -> SearchPage | None:
     started = monotonic()
     prompted = False
     expected = _search_url(number, recent)
     while not stop.is_set():
-        reason = "等待站点公告列表超时"
-        if document := read():
-            nodes = tuple(document.walk())
-            names = {node.name for node in nodes}
-            if document.name.strip() == "405" or any("HTTP ERROR 405" in name for name in names):
-                reason = "站点返回 HTTP 405，访问被阻断"
-            elif _matches_url(document.value, expected):
-                cards = tuple(node for node in nodes if node.has_class("project-card"))
-                counts = (match for name in names if (match := RESULT_COUNT.fullmatch(name)))
-                count = next(counts, None)
-                total = int(count[1].replace(",", "")) if count else None
-                pager = next((node for node in nodes if node.has_class("pager-box")), None)
-                controls = tuple(pager.walk()) if pager else ()
-                active = next((node for node in controls if node.has_class("number") and node.has_class("active")), None)
-                at_page = active is not None and active.name == str(number) if pager else number == 1
-                if not at_page:
-                    reason = f"等待目标页码 {number} 确认超时"
-                elif cards or total == 0 or "无搜索结果" in names:
-                    batch = frozenset(_detail_link(link.value) or link.name for card in cards if (link := _title_link(card)))
-                    if batch in seen_batches:
-                        reason = "翻页后重复返回同一批公告，等待新列表超时"
-                    else:
-                        seen_batches.add(batch)
-                        button = next((node for node in controls if node.has_class("btn-next")), None)
-                        last = (
-                            button.has_class("disabled") if button else
-                            pager is None and (not cards or total == len(cards))
-                        )
-                        newest_first = any(node.has_class("active") and node.name in DESCENDING for node in nodes)
-                        return SearchPage(cards, total, newest_first, last, button)
-            elif number > 1:
-                reason = f"翻页后未到达目标页码 {number}"
+        document = read()
+        try:
+            page = _search_page(document, expected, number)
+        except SiteError as error:
+            reason = str(error)
+        else:
+            batch = frozenset(map(_card_identity, page.cards))
+            if batch not in seen_batches:
+                seen_batches.add(batch)
+                return page
+            reason = "翻页后重复返回同一批公告，等待新列表超时"
         elapsed = monotonic() - started
         if elapsed >= WAIT_SECONDS:
             raise SiteError(f"{reason}（{expected}）")
@@ -175,7 +201,7 @@ def _read_notices(
     if recent and (reason := os.environ.get("PROCUREMENT_SUNSHINE_UNFILTERED")):
         report(f"{SOURCE} · 从未限定发布时间的第 1 页采集 · {reason}")
         recent = False
-    seen_batches: set[frozenset[str]] = set()
+    seen_batches: set[frozenset[tuple[str, ...]]] = set()
     seen_links: set[str] = set()
     previous_date: date | None = None
     descending = True
@@ -220,6 +246,10 @@ def _read_notices(
             if stop.is_set():
                 return
             button = page.next_button
-            if button is None or button.invoke is None or not _matches_url(button.value, _search_url(number + 1, recent)):
+            if button is None or button.invoke is None:
                 raise SiteError("找不到可打开目标页码的「下一页」控件。")
+            if button.value and button.value != "javascript:void(0)" and not _matches_url(
+                button.value, _search_url(number + 1, recent),
+            ):
+                raise SiteError("「下一页」控件的链接与目标页码不符。")
             button.invoke()

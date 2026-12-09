@@ -45,6 +45,7 @@ class Browser:
         self.page = 0
         self.closed = False
         self.stalled = False
+        self.updates_in_place = False
 
     @contextmanager
     def open(self, url: str) -> Iterator[ReadDocument]:
@@ -62,6 +63,8 @@ class Browser:
         url = self.start_url.replace("page=1", f"page={self.page + 1}")
         next_url = url.replace(f"page={self.page + 1}", f"page={self.page + 2}")
         last = self.page + 1 == len(self.pages)
+        if self.updates_in_place:
+            url, next_url = self.start_url, ""
         return Element(name="公告搜索", value=url, children=(
             Element(name=f"{self.total} 个相关结果"),
             Element(name="发布日期倒序" if self.descending else "", class_name="active"),
@@ -158,7 +161,7 @@ class JingdezhenSunshineCollectionTests(unittest.TestCase):
         def next_source() -> Generator[SourceEvent, None, None]:
             yield Notice("监控中心采购", TODAY, "采购公告", "https://example.com/notice/101")
 
-        for stalled, reason in ((True, "未到达目标页码 2"), (False, "重复返回同一批公告")):
+        for stalled, reason in ((True, "等待目标页码 2 确认超时"), (False, "重复返回同一批公告")):
             with self.subTest(stalled=stalled), TemporaryDirectory() as directory:
                 browser = Browser(total=2, pages=[first, first])
                 browser.stalled = stalled
@@ -176,6 +179,42 @@ class JingdezhenSunshineCollectionTests(unittest.TestCase):
                 self.assertEqual(result.row_count, 2)
                 self.assertTrue(browser.closed)
                 self.assertTrue(any("第 2 页 · 已完成 1 页 · " in m and reason in m for m in messages), messages)
+
+    def test_invokes_next_button_when_pagination_keeps_the_same_url(self) -> None:
+        browser = Browser(total=2, pages=[
+            (card(100, TODAY, "采购", "监控设备采购"),),
+            (card(101, TODAY, "变更", "监控设备更正"),),
+        ])
+        browser.updates_in_place = True
+        messages: list[str] = []
+        events = list(jingdezhen_sunshine.source(
+            TODAY, TODAY, 2, open_search=browser.open, report=messages.append,
+        ).read())
+        self.assertEqual([notice.title for notice in events if isinstance(notice, Notice)],
+                         ["监控设备采购", "监控设备更正"])
+        self.assertTrue(any("已到末页 · 核对 2 条公告" in m for m in messages), messages)
+
+    def test_different_malformed_pages_and_uia_errors_do_not_hide_later_notices(self) -> None:
+        def missing_title(day: date) -> Element:
+            return Element(class_name="project-card", children=(Element(name=day.isoformat()),))
+
+        failed = Element(class_name="project-card", read_error="Windows UI Automation 读取失败（卡片已失效）")
+        browser = Browser(total=4, pages=[
+            (missing_title(TODAY),),
+            (missing_title(TODAY - timedelta(days=1)), failed),
+            (card(103, TODAY, "采购", "监控设备采购"),),
+        ])
+        messages: list[str] = []
+        with TemporaryDirectory() as directory, patch.object(jingdezhen_sunshine, "WAIT_SECONDS", 0):
+            result = run_collection(
+                CollectionSettings(TODAY, TODAY, 3, Path(directory), keywords=("监控",), model=None),
+                sources=(jingdezhen_sunshine.source(TODAY, TODAY, 3, open_search=browser.open),),
+                report=messages.append,
+            )
+        self.assertEqual(result.status, CollectionStatus.PARTIAL)
+        self.assertEqual(result.row_count, 1)
+        self.assertEqual(sum("缺少标题" in m for m in messages), 2)
+        self.assertTrue(any("第 2 条公告 · Windows UI Automation 读取失败" in m for m in messages), messages)
 
     def test_operator_can_retry_from_unfiltered_first_page_with_a_logged_reason(self) -> None:
         browser = Browser(total=0, pages=[()])

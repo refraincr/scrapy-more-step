@@ -52,6 +52,7 @@ class CollectorWindow(ttk.Frame):
         self.result: Path | None = None
         self.stop: Event | None = None
         self.closing = False
+        self.wait_for_browser_on_close = False
         local_app_data = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
         self.keywords_path = local_app_data / "procurement-notice-collector" / "keywords.txt"
         today = date.today()
@@ -269,6 +270,7 @@ class CollectorWindow(ttk.Frame):
         self.result = None
         stop = Event()
         self.stop = stop
+        self.wait_for_browser_on_close = jingdezhen_sunshine.SOURCE in selected_sources
         self.start_button.configure(state="disabled")
         self.stop_button.configure(state="normal")
         self.open_button.configure(state="disabled")
@@ -297,7 +299,7 @@ class CollectorWindow(ttk.Frame):
             self.events.put(error)
 
     def close(self) -> None:
-        if self.stop is None:
+        if self.stop is None or not self.wait_for_browser_on_close:
             self.winfo_toplevel().destroy()
             return
         self.closing = True

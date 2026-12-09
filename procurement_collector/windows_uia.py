@@ -24,6 +24,7 @@ class Element:
     value: str = ""
     children: tuple["Element", ...] = ()
     invoke: Callable[[], None] | None = None
+    read_error: str = ""
 
     def walk(self) -> Iterator["Element"]:
         yield self
@@ -36,6 +37,10 @@ class Element:
 
 ReadDocument = Callable[[], Element | None]
 ELEMENT_NOT_AVAILABLE = 0x80040201
+
+
+def _element_unavailable(hresult: int) -> bool:
+    return hresult & 0xFFFFFFFF == ELEMENT_NOT_AVAILABLE
 
 
 def _launch_command(marker: Path) -> list[str]:
@@ -69,10 +74,11 @@ def _launch_command(marker: Path) -> list[str]:
 
 
 class _Automation:
-    def __init__(self, api: Any, client: Any) -> None:
+    def __init__(self, api: Any, client: Any, item_class: str) -> None:
         # comtypes generates the interfaces from the Windows type library at runtime.
         self.api = api
         self.client = client
+        self.item_class = item_class
         self.document_condition = client.CreatePropertyCondition(api.UIA_AutomationIdPropertyId, "RootWebArea")
         self.window_condition = client.CreatePropertyCondition(api.UIA_ClassNamePropertyId, "Chrome_WidgetWin_1")
         self.cache = client.CreateCacheRequest()
@@ -94,7 +100,7 @@ class _Automation:
             try:
                 handles[window.CurrentNativeWindowHandle] = window
             except COMError as error:
-                if error.hresult & 0xFFFFFFFF != ELEMENT_NOT_AVAILABLE:
+                if not _element_unavailable(error.hresult):
                     raise
         return handles
 
@@ -115,6 +121,17 @@ class _Automation:
                 yield array.GetElement(index)
 
     def _snapshot(self, element: Any) -> Element:
+        from comtypes import COMError  # type: ignore[attr-defined]
+
+        class_name = element.CachedClassName
+        try:
+            return self._snapshot_properties(element, class_name)
+        except COMError as error:
+            if self.item_class not in class_name.split():
+                raise
+            return Element(class_name=class_name, read_error=f"Windows UI Automation 读取失败（{error}）")
+
+    def _snapshot_properties(self, element: Any, class_name: str) -> Element:
         value = element.GetCachedPropertyValue(self.api.UIA_ValueValuePropertyId)
         invoke = None
         if element.CachedIsEnabled and element.GetCachedPropertyValue(self.api.UIA_IsInvokePatternAvailablePropertyId):
@@ -129,7 +146,7 @@ class _Automation:
 
         return Element(
             name=element.CachedName.strip(),
-            class_name=element.CachedClassName,
+            class_name=class_name,
             value=value if isinstance(value, str) else "",
             children=tuple(self._snapshot(child) for child in self._elements(element.GetCachedChildren())),
             invoke=invoke,
@@ -137,7 +154,7 @@ class _Automation:
 
 
 @contextmanager
-def open_window(url: str, *, stop: Event) -> Iterator[ReadDocument]:
+def open_window(url: str, *, stop: Event, item_class: str) -> Iterator[ReadDocument]:
     if sys.platform != "win32":
         raise SiteError("景德镇阳光采购平台采集需要 Windows UI Automation。")
     from comtypes import COMError, CoInitialize, CoUninitialize  # type: ignore[attr-defined]
@@ -146,7 +163,7 @@ def open_window(url: str, *, stop: Event) -> Iterator[ReadDocument]:
     CoInitialize()  # type: ignore[no-untyped-call]
     try:
         api = GetModule("UIAutomationCore.dll")
-        automation = _Automation(api, CreateObject(api.CUIAutomation, interface=api.IUIAutomation))
+        automation = _Automation(api, CreateObject(api.CUIAutomation, interface=api.IUIAutomation), item_class)
         with TemporaryDirectory(prefix="procurement-sunshine-") as directory:
             marker = Path(directory) / "start.html"
             title = f"公告采集 {uuid4().hex}"
@@ -182,7 +199,7 @@ def open_window(url: str, *, stop: Event) -> Iterator[ReadDocument]:
                         document: Element | None = automation.read(window)
                     except COMError as error:
                         # Chrome can replace the UIA document during navigation.
-                        if error.hresult & 0xFFFFFFFF != ELEMENT_NOT_AVAILABLE:
+                        if not _element_unavailable(error.hresult):
                             raise
                         document = None
                     if document is None and handle not in automation.windows():
@@ -203,7 +220,7 @@ def open_window(url: str, *, stop: Event) -> Iterator[ReadDocument]:
                 try:
                     automation.close(window)
                 except COMError as error:
-                    if error.hresult & 0xFFFFFFFF != ELEMENT_NOT_AVAILABLE:
+                    if not _element_unavailable(error.hresult):
                         raise
     except (COMError, OSError) as error:
         raise SiteError(f"Windows UI Automation 无法操作采集窗口（{error}）") from error
