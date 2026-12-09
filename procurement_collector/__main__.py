@@ -13,7 +13,7 @@ from threading import Event, Thread
 from tkinter import filedialog, messagebox, ttk
 
 from . import ccgp, heimao, intermediary, jiangxi_bidding, jiangxi_emall, xindian
-from . import jingdezhen_sunshine
+from . import jiangxi_procurement, jingdezhen_sunshine
 from .collection import CollectionResult, CollectionSettings, run_collection
 from .credentials import forget_model_credential, load_saved_model, save_model_credential
 from .keywords import load_keywords, save_keywords
@@ -36,6 +36,7 @@ def _source_builders(
         jiangxi_emall.SOURCE: jiangxi_emall.source,
         ccgp.SOURCE: ccgp.source,
         jingdezhen_sunshine.SOURCE: partial(jingdezhen_sunshine.source, stop=stop, report=report),
+        jiangxi_procurement.SOURCE: partial(jiangxi_procurement.source, stop=stop, report=report),
     }
 
 

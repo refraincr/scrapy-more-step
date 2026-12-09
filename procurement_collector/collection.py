@@ -16,7 +16,7 @@ from openpyxl.worksheet.worksheet import Worksheet
 from .heimao import SOURCE, FetchHtml, fetch_html, read_notices
 from .keywords import default_keywords, trim_keywords
 from .model import ModelError, ModelSettings, SendModelRequest, refine_title, send_request
-from .sources import CollectionSource, Notice, PageProgress, SiteError
+from .sources import CollectionSource, MatchesTitle, Notice, PageProgress, SiteError
 
 
 class ScreeningStatus(StrEnum):
@@ -77,9 +77,12 @@ class _SourceProgress:
             return "尚未开始读取页面"
         return f"{self.page.query} · 第 {self.page.number} 页"
 
-    def read(self, report: Callable[[str], None], stop: Event) -> Iterator[Notice]:
+    def read(
+        self, report: Callable[[str], None], stop: Event, matches_title: MatchesTitle,
+    ) -> Iterator[Notice]:
         try:
-            events = self.source.read()
+            read_matching = self.source.read_matching
+            events = self.source.read() if read_matching is None else read_matching(matches_title)
         except Exception as error:
             self._report_failure(error, report)
             return
@@ -131,6 +134,11 @@ def run_collection(
     settings.output_directory.mkdir(parents=True, exist_ok=True)
     configured_keywords = default_keywords() if settings.keywords is None else trim_keywords(settings.keywords)
     keywords = tuple(word.casefold() for word in configured_keywords)
+
+    def matches_title(title: str) -> bool:
+        folded_title = title.casefold()
+        return any(keyword in folded_title for keyword in keywords)
+
     rows: list[_SourcedNotice] = []
     reviews: list[tuple[_SourcedNotice, str]] = []
     seen: set[tuple[str, str]] = set()
@@ -145,11 +153,11 @@ def run_collection(
         if source is None or stop.is_set():
             break
         progress = _SourceProgress(source)
-        for notice in progress.read(report, stop):
+        for notice in progress.read(report, stop, matches_title):
             if not settings.start_date <= notice.published <= settings.end_date:
                 continue
             key = (source.name, notice.link)
-            if key in seen or not any(keyword in notice.title.casefold() for keyword in keywords):
+            if key in seen or not matches_title(notice.title):
                 continue
             seen.add(key)
             record = _SourcedNotice(source.name, notice)

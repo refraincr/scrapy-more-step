@@ -27,14 +27,16 @@ class PageProgress:
 
 
 SourceEvent = Notice | PageProgress | SiteError
+MatchesTitle = Callable[[str], bool]
 
 
 @dataclass(frozen=True)
 class CollectionSource:
-    """Report each page before reading it and again after reading its notices."""
+    """Report pages and notices, optionally screening titles before opening details."""
 
     name: str
     read: Callable[[], Generator[SourceEvent, None, None]]
+    read_matching: Callable[[MatchesTitle], Generator[SourceEvent, None, None]] | None = None
 
 
 def fetch_text(request: Request) -> str:

@@ -13,7 +13,7 @@ using System.Windows.Automation;
 
 // The window lookup, hyperlink values and paging invocation come from the
 // jdzy reader in the previous collector's chrome_handoff.cs.
-internal sealed class SunshineReader
+internal sealed partial class SunshineReader
 {
     private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
     private static readonly Regex Count = new Regex(@"^([0-9][0-9,]*)\s*个相关结果");
@@ -60,7 +60,14 @@ internal sealed class SunshineReader
         {
             using (var browser = Process.GetProcessById(int.Parse(args[0], CultureInfo.InvariantCulture)))
             {
-                try { new SunshineReader(browser, new Uri(args[1])).Run(); }
+                try
+                {
+                    var reader = new SunshineReader(browser, new Uri(args[1]));
+                    if (reader.entry.AbsolutePath == "/maincms-web/fullSearchingJx")
+                        new JiangxiProcurementReader(reader).Run();
+                    else
+                        reader.Run();
+                }
                 finally
                 {
                     if (!browser.HasExited)

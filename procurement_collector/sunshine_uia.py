@@ -37,6 +37,7 @@ class ReaderReply(TypedDict, total=False):
     total: int | None
     last: bool
     descending: bool
+    url: str
 
 
 Request = Callable[[str], ReaderReply]
@@ -91,6 +92,8 @@ class Reader:
                 message["rows"] = [_reader_row(row) for row in rows]
             if message.get("total") is not None and type(message["total"]) is not int:
                 raise SiteError("Windows UI Automation 读取组件返回的公告总数无效。")
+            if "url" in message and not isinstance(message["url"], str):
+                raise SiteError("Windows UI Automation 读取组件返回的详情链接无效。")
             return message
         if self.stop.is_set():
             return {}
@@ -128,6 +131,7 @@ def build_reader(output: Path) -> None:
             f"/reference:{framework / 'WPF/UIAutomationTypes.dll'}",
             f"/reference:{framework / 'System.Web.Extensions.dll'}",
             str(Path(__file__).with_name("sunshine_reader.cs")),
+            str(Path(__file__).with_name("jiangxi_procurement_reader.cs")),
         ],
         capture_output=True, encoding="oem", errors="replace",
         creationflags=subprocess.CREATE_NO_WINDOW, timeout=30,
@@ -139,7 +143,7 @@ def build_reader(output: Path) -> None:
 @contextmanager
 def open_reader(url: str, *, stop: Event) -> Iterator[Request]:
     if sys.platform != "win32":
-        raise SiteError("景德镇阳光采购平台采集需要 Windows UI Automation。")
+        raise SiteError("此公告来源需要 Windows UI Automation。")
     browser_path = browser_executable()
     if not browser_path.is_file():
         raise SiteError(
