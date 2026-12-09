@@ -1,3 +1,4 @@
+import json
 import sys
 import unittest
 from collections.abc import Generator, Iterator
@@ -9,13 +10,15 @@ from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from time import monotonic
 from unittest.mock import patch
+from urllib.request import Request as ModelRequest
 
 from openpyxl import load_workbook
 
 from procurement_collector import jiangxi_procurement
 from procurement_collector.__main__ import SOURCE_BUILDERS
 from procurement_collector.collection import CollectionSettings, CollectionStatus, run_collection
-from procurement_collector.sources import CollectionSource, Notice, SourceEvent
+from procurement_collector.model import ModelSettings
+from procurement_collector.sources import CollectionSource, Notice, SiteError, SourceEvent
 from procurement_collector.sunshine_uia import ReaderReply, ReaderRow, Request, browser_executable, open_reader
 
 
@@ -24,7 +27,7 @@ FIRST = BASE + "836661f4-9ba9-4bc2-917d-8b3cc87f3732"
 SECOND = BASE + "cdc055c3-f0e0-4ed0-b20b-27488880ef94"
 START = date(2026, 12, 1)
 END = date(2026, 12, 9)
-INTENT = "某单位办公桌椅及机房改造政府采购意向公告"
+INTENT = "某单位12月政府采购意向公告"
 
 
 def row(title: str, *, day: str = "2026-12-09", category: str = "", url: str = "") -> ReaderRow:
@@ -35,27 +38,39 @@ class JiangxiProcurementTests(unittest.TestCase):
     def test_source_can_be_selected_independently(self) -> None:
         self.assertEqual(SOURCE_BUILDERS["江西省政府采购网"](START, END, 2).name, "江西省政府采购网")
 
-    def test_title_screening_and_pagination_export_one_row_per_notice(self) -> None:
+    def test_intent_projects_and_list_titles_export_one_row_per_notice(self) -> None:
         @contextmanager
         def open_search(url: str) -> Iterator[Request]:
             self.assertEqual(url, "https://zfcg.jxf.gov.cn/maincms-web/fullSearchingJx")
             replies: dict[str, ReaderReply] = {
                 "search 2026-12-01 2026-12-09": {},
                 "read 1": {"rows": [
-                    row(INTENT),
-                    row("某单位12月政府采购意向公告"),
+                    row(INTENT, url=FIRST),
+                    row("机房改造政府采购意向公告"),
                     row("机房改造旧公告", day="2026-11-30", category="采购公告", url=SECOND),
+                    row("某单位十二月采购计划", category="采购意向"),
                 ], "last": False},
                 "open 1": {},
-                "detail": {"url": FIRST},
                 "return": {},
+                "open 2": {},
                 "next 2": {},
                 "read 2": {"rows": [
                     row(INTENT, url=FIRST),
                     row("机房升级", day="2026-12-01", category="采购公告", url=SECOND),
                 ], "last": False},
             }
-            yield replies.__getitem__
+            position = ""
+
+            def request(command: str) -> ReaderReply:
+                nonlocal position
+                if command.startswith("open "):
+                    position = command
+                if command == "detail":
+                    projects = ["办公桌椅", "机房改造"] if position == "open 1" else ["办公桌椅"]
+                    return {"url": FIRST if position == "open 1" else "", "projects": projects}
+                return replies[command]
+
+            yield request
 
         with TemporaryDirectory() as directory:
             settings = CollectionSettings(
@@ -80,7 +95,7 @@ class JiangxiProcurementTests(unittest.TestCase):
             finally:
                 workbook.close()
 
-    def test_unreadable_matching_notices_mark_source_partial_and_preserve_other_rows(self) -> None:
+    def test_missing_export_fields_leave_cells_blank_without_failing_the_source(self) -> None:
         @contextmanager
         def open_search(_url: str) -> Iterator[Request]:
             replies: dict[str, ReaderReply] = {
@@ -88,13 +103,27 @@ class JiangxiProcurementTests(unittest.TestCase):
                 "read 1": {"rows": [
                     row("机房改造，类型待定", url=FIRST),
                     row("另一个机房改造公告", category="变更公告"),
+                    row("机房升级采购计划", category="采购意向"),
                     row(INTENT, category="变更公告", url=SECOND),
                 ], "last": True},
                 "open 2": {},
-                "detail": {"waiting": "站点尚未显示详情"},
+                "open 3": {},
+                "open 4": {},
                 "return": {},
             }
-            yield replies.__getitem__
+            position = ""
+
+            def request(command: str) -> ReaderReply:
+                nonlocal position
+                if command.startswith("open "):
+                    position = command
+                if command == "detail":
+                    if position == "open 4":
+                        return {"url": FIRST, "projects": ["机房改造"]}
+                    return {"waiting": "站点尚未显示详情"}
+                return replies[command]
+
+            yield request
 
         logs: list[str] = []
         with TemporaryDirectory() as directory, patch.object(jiangxi_procurement, "WAIT_SECONDS", 0):
@@ -102,15 +131,96 @@ class JiangxiProcurementTests(unittest.TestCase):
             result = run_collection(settings, report=logs.append, sources=[
                 jiangxi_procurement.source(START, END, 1, open_search=open_search),
             ])
-            self.assertEqual(result.status, CollectionStatus.PARTIAL)
-            self.assertEqual(result.row_count, 1)
+            self.assertEqual(result.status, CollectionStatus.COMPLETE)
+            self.assertEqual(result.row_count, 4)
             self.assertTrue(any("类型待定" in log and "无法确认公告类型" in log for log in logs))
             self.assertTrue(any("另一个机房改造公告" in log and "站点尚未显示详情" in log for log in logs))
             workbook = load_workbook(result.workbook)
             try:
-                self.assertEqual(workbook["采集结果"]["D2"].value, "变更公告")
+                sheet = workbook["采集结果"]
+                self.assertIsNone(sheet["D2"].value)
+                for coordinate in ("E3", "E4"):
+                    self.assertIsNone(sheet[coordinate].value)
+                    self.assertIsNone(sheet[coordinate].hyperlink)
+                self.assertEqual(sheet["D4"].value, "采购意向")
+                self.assertEqual(sheet["D5"].value, "变更公告")
+                self.assertEqual(sheet["E5"].value, SECOND)
             finally:
                 workbook.close()
+
+    def test_missing_intent_details_skip_rows_and_preserve_remaining_results(self) -> None:
+        @contextmanager
+        def open_search(_url: str) -> Iterator[Request]:
+            replies: dict[str, ReaderReply] = {
+                "search 2026-12-01 2026-12-09": {},
+                "read 1": {"rows": [
+                    row("无法打开的采购意向", url=FIRST),
+                    row("没有项目名称的采购意向", url=SECOND),
+                    row("机房升级", category="采购公告", url=FIRST),
+                ], "last": True},
+                "open 2": {},
+                "detail": {"url": SECOND, "projects": ["  "]},
+                "return": {},
+            }
+
+            def request(command: str) -> ReaderReply:
+                if command == "open 1":
+                    raise SiteError("公告行没有可调用的详情入口。")
+                return replies[command]
+
+            yield request
+
+        logs: list[str] = []
+        with TemporaryDirectory() as directory:
+            settings = CollectionSettings(START, END, 1, Path(directory), keywords=("机房",), model=None)
+            result = run_collection(settings, report=logs.append, sources=[
+                jiangxi_procurement.source(START, END, 1, open_search=open_search),
+            ])
+            self.assertEqual(result.status, CollectionStatus.PARTIAL)
+            self.assertEqual(result.row_count, 1)
+        self.assertTrue(any("无法打开的采购意向" in log and "没有可调用的详情入口" in log for log in logs))
+        self.assertTrue(any("没有项目名称的采购意向" in log and "未读到采购项目名称" in log for log in logs))
+
+    def test_projects_are_screened_individually_and_approval_resolves_model_failure(self) -> None:
+        @contextmanager
+        def open_search(_url: str) -> Iterator[Request]:
+            replies: dict[str, ReaderReply] = {
+                "search 2026-12-01 2026-12-09": {},
+                "read 1": {"rows": [row(INTENT, url=FIRST)], "last": True},
+                "open 1": {},
+                "detail": {"url": FIRST, "projects": ["办公桌椅", "机房家具", "监控平台维护", "机房改造"]},
+                "return": {},
+            }
+            yield replies.__getitem__
+
+        submitted: list[str] = []
+
+        def respond(request: ModelRequest, _timeout: float) -> bytes:
+            assert isinstance(request.data, bytes)
+            messages = json.loads(request.data)["messages"]
+            project: str = json.loads(messages[1]["content"])["title"]
+            submitted.append(project)
+            if project == "监控平台维护":
+                return b'{"choices":[]}'
+            decision = "通过" if project == "机房改造" else "拒绝"
+            return json.dumps({"choices": [{"message": {"content": decision}}]}).encode()
+
+        with TemporaryDirectory() as directory:
+            settings = CollectionSettings(
+                START, END, 1, Path(directory), keywords=("办公", "机房", "监控"), excluded_phrases=("机房家具",),
+                model=ModelSettings(api_key="test-key"),
+            )
+            result = run_collection(settings, report=lambda _: None, send_model_request=respond, sources=[
+                jiangxi_procurement.source(START, END, 1, open_search=open_search),
+            ])
+            self.assertEqual(result.row_count, 1)
+            workbook = load_workbook(result.workbook)
+            try:
+                self.assertEqual(workbook["采集结果"]["A2"].value, INTENT)
+                self.assertEqual(workbook["待复核"].max_row, 1)
+            finally:
+                workbook.close()
+        self.assertEqual(submitted, ["办公桌椅", "监控平台维护", "机房改造"])
 
     def test_unconfirmed_query_reports_reason_and_continues_to_another_source(self) -> None:
         @contextmanager
@@ -146,7 +256,7 @@ class JiangxiProcurementTests(unittest.TestCase):
                     row("另一条机房改造采购公告", category="采购公告"),
                 ], "last": False},
                 "open 1": {},
-                "detail": {"url": FIRST},
+                "detail": {"url": FIRST, "projects": ["机房改造"]},
                 "return": {"waiting": "列表标签页未恢复"},
             }
             yield replies.__getitem__
@@ -161,14 +271,15 @@ class JiangxiProcurementTests(unittest.TestCase):
             self.assertTrue(any("列表标签页未恢复" in log and "已完成 0 页" in log for log in logs))
             workbook = load_workbook(result.workbook)
             try:
-                self.assertEqual(result.row_count, 2)
+                self.assertEqual(result.row_count, 3)
                 sheet = workbook["采集结果"]
                 self.assertEqual(sheet["E2"].value, FIRST)
                 self.assertEqual(sheet["E3"].value, SECOND)
+                self.assertIsNone(sheet["E4"].value)
             finally:
                 workbook.close()
 
-    def test_read_without_keyword_screening_only_uses_links_from_the_list(self) -> None:
+    def test_read_without_keyword_screening_also_reads_intent_projects(self) -> None:
         @contextmanager
         def open_search(_url: str) -> Iterator[Request]:
             replies: dict[str, ReaderReply] = {
@@ -177,11 +288,17 @@ class JiangxiProcurementTests(unittest.TestCase):
                     row(INTENT),
                     row("机房升级", category="采购公告", url=SECOND),
                 ], "last": True},
+                "open 1": {},
+                "detail": {"url": FIRST, "projects": ["机房改造"]},
+                "return": {},
             }
             yield replies.__getitem__
 
         events = jiangxi_procurement.source(START, END, 1, open_search=open_search).read()
-        self.assertEqual([event.link for event in events if isinstance(event, Notice)], [SECOND])
+        self.assertEqual(
+            [(event.link, event.project_names) for event in events if isinstance(event, Notice)],
+            [(FIRST, ("机房改造",)), (SECOND, ())],
+        )
 
 
 @unittest.skipUnless(sys.platform == "win32" and browser_executable().is_file(), "需要 Windows 和 Chrome for Testing")
@@ -197,15 +314,21 @@ class JiangxiProcurementBrowserTests(unittest.TestCase):
 <ul class="contentListUl">
     <li><div><a href="/maincms-web/articleJx?type=article&amp;id=deadbeef">机房升级</a>
         <span>2026-12-09 12:00:00</span></div><div>公告类型：采购公告</div></li>
-    <li onclick="window.open('/maincms-web/articleJx?type=article&amp;id=abc123', '_blank')">
-        <div><span>{INTENT}</span> <span>2026-12-09 11:00:00</span></div></li>
+    <li><div><a href="/maincms-web/articleJx?type=article&amp;id=abc123" target="_blank">{INTENT}</a>
+        <span>2026-12-09 11:00:00</span></div></li>
 </ul>
 <ul><li class="number active">1</li></ul><button class="btn-next" disabled>下一页</button>
 """
         detail = f"""<!doctype html><meta charset="utf-8"><title>公告详情</title>
-<div class="articleTitle">另一条公告</div>
+<h1 class="articleTitle">另一条公告</h1>
+<div class="articleMsg" role="group">
+    <p>现将本单位的政府采购意向公开如下：</p>
+    <table class="noticeTable"><tr><th>序号</th><th>采购项目名称</th><th>采购需求概况</th></tr>
+        <tr><td>1</td><td>办公桌椅</td><td>办公家具配置</td></tr>
+        <tr><td>2</td><td>机房改造</td><td>网络设备升级</td></tr></table>
+</div>
 <script>
-setTimeout(() => document.querySelector('.articleTitle').textContent = '{INTENT}', 1800);
+setTimeout(() => document.querySelector('.articleTitle').textContent = '{INTENT}', 2500);
 </script>
 """
 
@@ -240,7 +363,7 @@ setTimeout(() => document.querySelector('.articleTitle').textContent = '{INTENT}
                     self.assertEqual(first["category"], "采购公告")
                     self.assertEqual(first["url"], f"{origin}/maincms-web/articleJx?type=article&id=deadbeef")
                     self.assertEqual(second["title"], INTENT)
-                    self.assertEqual(second["url"], "")
+                    self.assertEqual(second["url"], f"{origin}/maincms-web/articleJx?type=article&id=abc123")
 
                     request("open 2")
                     deadline = monotonic() + 12
@@ -256,6 +379,7 @@ setTimeout(() => document.querySelector('.articleTitle').textContent = '{INTENT}
                         self.fail(f"详情地址未确认：{article}")
                     self.assertTrue(saw_unconfirmed_title)
                     self.assertEqual(article["url"], f"{origin}/maincms-web/articleJx?type=article&id=abc123")
+                    self.assertEqual(article["projects"], ["办公桌椅", "机房改造"])
             finally:
                 server.shutdown()
                 thread.join()

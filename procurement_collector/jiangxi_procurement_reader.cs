@@ -314,7 +314,7 @@ internal sealed partial class SunshineReader
             return new Row {
                 title = title, day = dateIndex < 0 ? "" : lines[dateIndex].Substring(0, 10), category = category,
                 url = link == null ? "" : CachedValue(link), identity = Name(item) + "|" + string.Join("|", lines),
-                error = "", Element = item,
+                error = "", Element = link ?? item,
             };
         }
 
@@ -397,8 +397,8 @@ internal sealed partial class SunshineReader
         {
             var address = DetailAddress(CachedValue(document));
             var active = SelectedTab(window);
-            if (address == null || active == null || tabsBeforeDetail == null || detailRow == null)
-                return Wait("公告详情页尚未显示有效地址");
+            if (active == null || tabsBeforeDetail == null || detailRow == null || IsList(document))
+                return Wait("公告详情页尚未打开");
             string key = TabKey(active);
             if (key != listTab && tabsBeforeDetail.Contains(key))
                 return Wait("无法确认当前标签页由本条公告打开");
@@ -406,7 +406,34 @@ internal sealed partial class SunshineReader
             if (headline == null || NormalizeTitle(Text(headline)) != NormalizeTitle(detailRow.title))
                 return Wait("详情页尚未显示本条公告的标题");
             detailTab = key == listTab ? null : key;
-            return new { url = address.AbsoluteUri };
+            string url = address == null ? "" : address.AbsoluteUri;
+            if (!detailRow.title.Contains("采购意向"))
+                return new { url = url };
+            var body = ByClass(nodes, "articleMsg");
+            if (body == null || !TextNodes(Descendants(body)).Any(node => Name(node).Length > 0))
+                return Wait("公告详情尚未加载采购意向正文");
+            return new { url = url, projects = ReadProjectNames(body).Distinct().ToArray() };
+        }
+
+        private static IEnumerable<string> ReadProjectNames(AutomationElement body)
+        {
+            foreach (var table in Descendants(body).Where(node => node.Cached.ControlType == ControlType.Table))
+            {
+                int projectColumn = -1;
+                foreach (var row in Descendants(table).Where(node => node.Cached.ControlType == ControlType.DataItem))
+                {
+                    var cells = row.CachedChildren.Cast<AutomationElement>().Where(node =>
+                        node.Cached.ControlType == ControlType.DataItem || node.Cached.ControlType == ControlType.HeaderItem)
+                        .Select(Text).ToArray();
+                    if (cells.Length == 0)
+                        continue;
+                    int heading = Array.FindIndex(cells, value => Regex.Replace(value, @"\s+", "") == "采购项目名称");
+                    if (heading >= 0)
+                        projectColumn = heading;
+                    else if (projectColumn >= 0 && projectColumn < cells.Length && cells[projectColumn].Length > 0)
+                        yield return cells[projectColumn];
+                }
+            }
         }
 
         private static string NormalizeTitle(string title)

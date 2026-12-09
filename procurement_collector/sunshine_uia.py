@@ -38,6 +38,7 @@ class ReaderReply(TypedDict, total=False):
     last: bool
     descending: bool
     url: str
+    projects: list[str]
 
 
 Request = Callable[[str], ReaderReply]
@@ -94,6 +95,10 @@ class Reader:
                 raise SiteError("Windows UI Automation 读取组件返回的公告总数无效。")
             if "url" in message and not isinstance(message["url"], str):
                 raise SiteError("Windows UI Automation 读取组件返回的详情链接无效。")
+            if "projects" in message:
+                projects = message["projects"]
+                if not isinstance(projects, list) or not all(isinstance(name, str) for name in projects):
+                    raise SiteError("Windows UI Automation 读取组件返回的采购项目名称无效。")
             return message
         if self.stop.is_set():
             return {}

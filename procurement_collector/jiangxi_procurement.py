@@ -25,7 +25,7 @@ def source(
     start: date, end: date, max_pages: int, *,
     stop: Event | None = None, report: Callable[[str], None] = print, open_search: OpenSearch | None = None,
 ) -> CollectionSource:
-    """Use title screening from the collection before opening any notice details."""
+    """Read project names for intents and resolve links for matching list titles."""
     stop = stop if stop is not None else Event()
     reader = partial(_read_notices, start, end, max_pages, stop, report, open_search or partial(open_reader, stop=stop))
     return CollectionSource(SOURCE, partial(reader, None), reader)
@@ -72,7 +72,7 @@ def _notice(
     row: ReaderRow, start: date, end: date, matches_title: MatchesTitle | None,
 ) -> Notice | None:
     title = row["title"].strip()
-    if title and matches_title is not None and not matches_title(title):
+    if title and "采购意向" not in title and matches_title is not None and not matches_title(title):
         return None
     if row["error"]:
         raise SiteError(row["error"])
@@ -89,27 +89,28 @@ def _notice(
         category = "采购意向"
     if not category and "政府采购意向公告" in title:
         category = "采购意向"
-    if not category:
-        raise SiteError("无法确认公告类型。")
-    return Notice(title, published, category, _detail_link(row["url"]))
+    warnings = () if category else ("无法确认公告类型。",)
+    return Notice(title, published, category, _detail_link(row["url"]), export_warnings=warnings)
 
 
 def _read_detail(
-    request: Request, position: int, notice: Notice, stop: Event, report: Callable[[str], None],
-) -> Generator[Notice | SiteError, None, None]:
-    try:
-        _wait_for_action(request, f"open {position}", "等待打开公告详情", stop, report)
+    request: Request, position: int, notice: Notice, intent: bool, stop: Event, report: Callable[[str], None],
+) -> Notice | None:
+    _wait_for_action(request, f"open {position}", "等待打开公告详情", stop, report)
+    if intent:
+        reply = _wait(request, "detail", lambda reply: "projects" in reply, "等待读取采购项目名称", stop, report)
+    else:
         reply = _wait(request, "detail", lambda reply: "url" in reply, "等待读取详情链接", stop, report)
-        if reply is None:
-            return
-        link = _detail_link(reply.get("url", ""))
-        if not link:
-            raise SiteError("无法取得有效详情链接。")
-        yield replace(notice, link=link)
-    except SiteError as error:
-        yield error
-    if not stop.is_set():
-        _wait_for_action(request, "return", "等待返回公告列表", stop, report)
+    if reply is None:
+        return None
+    projects = tuple(name.strip() for name in reply.get("projects", []) if name.strip())
+    if intent and not projects:
+        raise SiteError("详情中未读到采购项目名称。")
+    link = notice.link or _detail_link(reply.get("url", ""))
+    warnings = notice.export_warnings
+    if not link:
+        warnings += ("详情页未提供有效详情链接。",)
+    return replace(notice, link=link, project_names=projects, export_warnings=warnings)
 
 
 def _wait_for_action(request: Request, command: str, task: str, stop: Event, report: Callable[[str], None]) -> None:
@@ -147,18 +148,27 @@ def _read_notices(
                     continue
                 if notice is None:
                     continue
-                if notice.link:
+                intent = "采购意向" in notice.title
+                if not intent and notice.link:
                     yield notice
-                elif matches_title is None:
-                    yield SiteError(f"{location} · 列表缺少详情链接。")
-                elif not list_available:
-                    yield SiteError(f"{location} · 无法返回列表以打开详情。")
-                else:
+                    continue
+                try:
+                    if not list_available:
+                        raise SiteError("无法返回列表以打开详情。")
+                    detail = _read_detail(request, position, notice, intent, stop, report)
+                    if detail is None:
+                        return
+                    yield detail
+                except SiteError as error:
+                    if intent:
+                        yield SiteError(f"{location} · {error}")
+                    else:
+                        warning = f"无法取得详情链接（{error}）"
+                        yield replace(notice, export_warnings=(*notice.export_warnings, warning))
+                if list_available:
                     try:
-                        for event in _read_detail(request, position, notice, stop, report):
-                            yield SiteError(f"{location} · {event}") if isinstance(event, SiteError) else event
+                        _wait_for_action(request, "return", "等待返回公告列表", stop, report)
                     except SiteError as error:
-                        # The page snapshot still holds direct links for remaining rows.
                         yield SiteError(f"{location} · {error}")
                         list_available = False
             if stop.is_set() or not list_available:

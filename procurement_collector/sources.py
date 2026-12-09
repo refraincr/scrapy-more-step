@@ -16,6 +16,8 @@ class Notice:
     published: date
     category: str
     link: str
+    project_names: tuple[str, ...] = ()
+    export_warnings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -39,6 +39,7 @@ class CollectionSettings:
     output_directory: Path
     keywords: tuple[str, ...] | None = None
     model: ModelSettings | None = ModelSettings()
+    excluded_phrases: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.start_date > self.end_date:
@@ -134,10 +135,10 @@ def run_collection(
     settings.output_directory.mkdir(parents=True, exist_ok=True)
     configured_keywords = default_keywords() if settings.keywords is None else trim_keywords(settings.keywords)
     keywords = tuple(word.casefold() for word in configured_keywords)
+    excluded_phrases = tuple(phrase.casefold() for phrase in trim_keywords(settings.excluded_phrases))
 
     def matches_title(title: str) -> bool:
-        folded_title = title.casefold()
-        return any(keyword in folded_title for keyword in keywords)
+        return _matches_title(title, keywords, excluded_phrases)
 
     rows: list[_SourcedNotice] = []
     reviews: list[tuple[_SourcedNotice, str]] = []
@@ -157,13 +158,18 @@ def run_collection(
             if not settings.start_date <= notice.published <= settings.end_date:
                 continue
             key = (source.name, notice.link)
-            if key in seen or not matches_title(notice.title):
+            screening_texts = tuple(
+                text for text in (notice.project_names or (notice.title,)) if matches_title(text)
+            )
+            if not screening_texts or (notice.link and key in seen):
                 continue
-            seen.add(key)
+            if notice.link:
+                seen.add(key)
             record = _SourcedNotice(source.name, notice)
             try:
-                if settings.model is None or refine_title(notice.title, settings.model, send_model_request):
+                if settings.model is None or _refine_notice(screening_texts, settings.model, send_model_request):
                     rows.append(record)
+                    _report_export_warnings(record, report)
             except ModelError as error:
                 reviews.append((record, str(error)))
         if progress.failed:
@@ -183,6 +189,44 @@ def run_collection(
             )
     report(f"已导出 {len(rows)} 条结果（{status}） · {output}")
     return CollectionResult(output, len(rows), collection_status)
+
+
+def _refine_notice(
+    screening_texts: tuple[str, ...], settings: ModelSettings, send: SendModelRequest,
+) -> bool:
+    failure = None
+    for text in screening_texts:
+        try:
+            if refine_title(text, settings, send):
+                return True
+        except ModelError as error:
+            if failure is None:
+                failure = error
+    if failure is not None:
+        raise failure
+    return False
+
+
+def _report_export_warnings(record: _SourcedNotice, report: Callable[[str], None]) -> None:
+    for warning in record.notice.export_warnings:
+        report(f"{record.source} · {record.notice.title} · {warning} Excel 对应字段留空。")
+
+
+def _matches_title(title: str, keywords: tuple[str, ...], excluded_phrases: tuple[str, ...]) -> bool:
+    title = title.casefold()
+    excluded_spans = [span for phrase in excluded_phrases for span in _match_spans(title, phrase)]
+    for keyword in keywords:
+        for start, end in _match_spans(title, keyword):
+            if not any(left <= start and end <= right for left, right in excluded_spans):
+                return True
+    return False
+
+
+def _match_spans(title: str, term: str) -> Iterator[tuple[int, int]]:
+    start = title.find(term)
+    while start != -1:
+        yield start, start + len(term)
+        start = title.find(term, start + 1)
 
 
 def _save_workbook(
@@ -230,9 +274,10 @@ def _write_sheet(
                 cell.data_type = "s"
             cell.font = Font(name="Microsoft YaHei", size=10)
         sheet.cell(sheet.max_row, 2).number_format = "yyyy-mm-dd"
-        link_cell = sheet.cell(sheet.max_row, 5)
-        link_cell.hyperlink = notice.link
-        link_cell.font = Font(name="Microsoft YaHei", size=10, color="1260A1", underline="single")
+        if notice.link:
+            link_cell = sheet.cell(sheet.max_row, 5)
+            link_cell.hyperlink = notice.link
+            link_cell.font = Font(name="Microsoft YaHei", size=10, color="1260A1", underline="single")
 
     sheet.freeze_panes = "A2"
     sheet.auto_filter.ref = sheet.dimensions
