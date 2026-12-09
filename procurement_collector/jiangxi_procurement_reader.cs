@@ -13,17 +13,19 @@ internal sealed partial class SunshineReader
         private const string Region = "景德镇市";
         private static readonly Regex Timestamp = new Regex(@"^\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2}:\d{2})?$");
         private static readonly Regex Category = new Regex(@"^公告类型(?:\s*[:：]\s*(.*))?$");
+        private static readonly Regex QueryEndDate = new Regex(@"查询日期到\s*(\d{4}-\d{2}-\d{2})");
         private readonly SunshineReader chrome;
         private string start;
         private string end;
+        private Result initialResult;
         private Result beforeSearch;
         private bool submitted;
-        private bool sawRefresh;
         private int expectedPage = 1;
         private Result loaded;
         private string listTab;
         private HashSet<string> tabsBeforeDetail;
         private string detailTab;
+        private Row detailRow;
 
         private sealed class Row
         {
@@ -41,6 +43,7 @@ internal sealed partial class SunshineReader
             internal Row[] Rows;
             internal int Total;
             internal int Page;
+            internal string QueryEnd;
             internal AutomationElement Next;
 
             internal bool SameRows(Result other)
@@ -50,7 +53,7 @@ internal sealed partial class SunshineReader
 
             internal bool SameResult(Result other)
             {
-                return other != null && Total == other.Total && SameRows(other);
+                return other != null && Total == other.Total && QueryEnd == other.QueryEnd && SameRows(other);
             }
         }
 
@@ -113,7 +116,7 @@ internal sealed partial class SunshineReader
             if (restriction != null)
                 return Wait("站点提示 " + restriction);
             if (command.Length == 1 && command[0] == "detail")
-                return ReadDetail(window, document);
+                return ReadDetail(window, document, nodes);
 
             int number;
             if (command.Length != 2 || !int.TryParse(command[1], out number) || number < 1)
@@ -228,6 +231,8 @@ internal sealed partial class SunshineReader
             {
                 if (number > 1 || loaded != null)
                     return Wait("请恢复景德镇市及本次采集的发布日期范围");
+                if (initialResult == null)
+                    initialResult = result;
                 submitted = false;
                 ApplyForm(nodes);
                 return Wait("正在选择景德镇市及发布日期范围");
@@ -235,18 +240,17 @@ internal sealed partial class SunshineReader
             if (!submitted)
             {
                 beforeSearch = result;
-                sawRefresh = false;
                 submitted = Invoke(ByClass(nodes, "megaloscope"));
                 return Wait(submitted ? "已提交查询，等待公告结果刷新" : "等待页面的搜索按钮");
             }
             if (result == null)
-            {
-                sawRefresh = true;
                 return Wait("等待查询结果和分页信息");
-            }
+            if (result.QueryEnd != end.Substring(0, 10))
+                return Wait("查询结果栏尚未显示所选结束日期");
             if (result.Page != number)
                 return Wait("等待公告列表切换到第 " + number + " 页");
-            if (loaded == null && result.SameResult(beforeSearch) && !sawRefresh)
+            if (loaded == null && result.SameResult(beforeSearch)
+                && (initialResult == null || result.SameResult(initialResult)))
                 return Wait("站点仍显示提交查询前的公告列表");
             if (loaded != null && loaded.Page != number && result.SameRows(loaded))
                 return Wait("翻页后公告列表尚未刷新");
@@ -261,22 +265,25 @@ internal sealed partial class SunshineReader
         private Result Snapshot(AutomationElement[] nodes)
         {
             var count = ByClass(nodes, "conditionwrap_list");
+            if (count == null)
+                return null;
+            var summary = TextNodes(Descendants(count)).Select(Name).ToArray();
             int total;
-            string totalText = count == null ? null : TextNodes(Descendants(count)).Select(Name)
-                .FirstOrDefault(text => int.TryParse(text.Replace(",", ""), out total));
-            if (totalText == null || !int.TryParse(totalText.Replace(",", ""), out total))
+            string totalText = summary.FirstOrDefault(text => int.TryParse(text.Replace(",", ""), out total));
+            var queryEnd = QueryEndDate.Match(string.Join(" ", summary));
+            if (!queryEnd.Success || totalText == null || !int.TryParse(totalText.Replace(",", ""), out total))
                 return null;
             var list = ByClass(nodes, "contentListUl");
             var rows = list == null ? new Row[0] : list.CachedChildren.Cast<AutomationElement>()
                 .Where(item => item.Cached.ControlType == ControlType.ListItem).Select(ReadRow).ToArray();
             if (total == 0 && rows.Length == 0)
-                return new Result { Rows = rows, Total = 0, Page = 1 };
+                return new Result { Rows = rows, Total = 0, Page = 1, QueryEnd = queryEnd.Groups[1].Value };
             var page = nodes.FirstOrDefault(item => HasClass(item, "number") && HasClass(item, "active"));
             int current;
             var next = ByClass(nodes, "btn-next");
             if (rows.Length == 0 || page == null || !int.TryParse(Name(page), out current) || next == null)
                 return null;
-            return new Result { Rows = rows, Total = total, Page = current, Next = next };
+            return new Result { Rows = rows, Total = total, Page = current, Next = next, QueryEnd = queryEnd.Groups[1].Value };
         }
 
         private Row ReadRow(AutomationElement item)
@@ -321,7 +328,7 @@ internal sealed partial class SunshineReader
         private Uri DetailAddress(string value)
         {
             Uri address;
-            if (Uri.TryCreate(chrome.entry, value, out address) && chrome.SameOrigin(address)
+            if (Uri.TryCreate(chrome.entry, value, out address) && chrome.SameOrigin(address) && address.UserInfo.Length == 0
                 && address.AbsolutePath == "/maincms-web/articleJx")
             {
                 var ids = HttpUtility.ParseQueryString(address.Query).GetValues("id");
@@ -333,13 +340,15 @@ internal sealed partial class SunshineReader
 
         private bool MatchesLoaded(AutomationElement[] nodes, Result result)
         {
-            return FormMatches(nodes) && result != null && loaded != null && loaded.Page == result.Page && result.SameRows(loaded);
+            return FormMatches(nodes) && result != null && loaded != null && loaded.Page == result.Page && result.SameResult(loaded);
         }
 
         private object Advance(AutomationElement[] nodes, int number, Result result)
         {
-            if (!MatchesLoaded(nodes, result) || number != expectedPage + 1 || result.Next == null)
-                return new { error = "翻页前无法确认当前公告列表。" };
+            if (number != expectedPage + 1)
+                return new { error = "申请翻页的页码不连续。" };
+            if (!MatchesLoaded(nodes, result) || result.Next == null)
+                return Wait("翻页前请恢复原查询条件及第 " + expectedPage + " 页公告列表");
             if (!Invoke(result.Next))
                 return new { error = "无法操作第 " + number + " 页的「下一页」控件。" };
             expectedPage = number;
@@ -378,22 +387,31 @@ internal sealed partial class SunshineReader
                 return new { error = "打开详情前无法确认公告列表标签页。" };
             tabsBeforeDetail = new HashSet<string>(tabs.Select(TabKey));
             detailTab = null;
-            if (!Invoke(result.Rows[position - 1].Element))
+            detailRow = result.Rows[position - 1];
+            if (!Invoke(detailRow.Element))
                 return new { error = "公告行没有可调用的详情入口。" };
             return new { };
         }
 
-        private object ReadDetail(AutomationElement window, AutomationElement document)
+        private object ReadDetail(AutomationElement window, AutomationElement document, AutomationElement[] nodes)
         {
             var address = DetailAddress(CachedValue(document));
             var active = SelectedTab(window);
-            if (address == null || active == null || tabsBeforeDetail == null)
+            if (address == null || active == null || tabsBeforeDetail == null || detailRow == null)
                 return Wait("公告详情页尚未显示有效地址");
             string key = TabKey(active);
             if (key != listTab && tabsBeforeDetail.Contains(key))
                 return Wait("无法确认当前标签页由本条公告打开");
+            var headline = ByClass(nodes, "articleTitle");
+            if (headline == null || NormalizeTitle(Text(headline)) != NormalizeTitle(detailRow.title))
+                return Wait("详情页尚未显示本条公告的标题");
             detailTab = key == listTab ? null : key;
             return new { url = address.AbsoluteUri };
+        }
+
+        private static string NormalizeTitle(string title)
+        {
+            return Regex.Replace(title, @"\s+", " ").Trim();
         }
 
         private object ReturnToList(AutomationElement window)
@@ -428,6 +446,7 @@ internal sealed partial class SunshineReader
                 return Wait("等待原查询结果恢复");
             tabsBeforeDetail = null;
             detailTab = null;
+            detailRow = null;
             return new { };
         }
     }

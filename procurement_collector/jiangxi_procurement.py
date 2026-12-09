@@ -3,6 +3,7 @@
 import re
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager
+from dataclasses import replace
 from datetime import date
 from functools import partial
 from threading import Event
@@ -24,19 +25,21 @@ def source(
     start: date, end: date, max_pages: int, *,
     stop: Event | None = None, report: Callable[[str], None] = print, open_search: OpenSearch | None = None,
 ) -> CollectionSource:
+    """Use title screening from the collection before opening any notice details."""
     stop = stop if stop is not None else Event()
     reader = partial(_read_notices, start, end, max_pages, stop, report, open_search or partial(open_reader, stop=stop))
-    return CollectionSource(SOURCE, partial(reader, lambda _title: True), reader)
+    return CollectionSource(SOURCE, partial(reader, None), reader)
 
 
 def _detail_link(value: str) -> str:
     try:
         address = urlsplit(urljoin(ENTRY, value))
-        identifiers = parse_qs(address.query).get("id", [])
+        identifiers = parse_qs(address.query, keep_blank_values=True).get("id", [])
+        valid_origin = (address.scheme == "https" and address.hostname == "zfcg.jxf.gov.cn"
+                        and address.port in (None, 443) and address.username is None)
     except ValueError:
         return ""
-    if (address.scheme == "https" and address.netloc.lower() == "zfcg.jxf.gov.cn"
-            and address.path == "/maincms-web/articleJx" and len(identifiers) == 1
+    if (valid_origin and address.path == "/maincms-web/articleJx" and len(identifiers) == 1
             and re.fullmatch(r"[0-9a-fA-F-]+", identifiers[0])):
         return address.geturl()
     return ""
@@ -66,10 +69,10 @@ def _wait(
 
 
 def _notice(
-    row: ReaderRow, start: date, end: date, matches_title: MatchesTitle,
+    row: ReaderRow, start: date, end: date, matches_title: MatchesTitle | None,
 ) -> Notice | None:
     title = row["title"].strip()
-    if title and not matches_title(title):
+    if title and matches_title is not None and not matches_title(title):
         return None
     if row["error"]:
         raise SiteError(row["error"])
@@ -92,15 +95,21 @@ def _notice(
 
 
 def _read_detail(
-    request: Request, position: int, stop: Event, report: Callable[[str], None],
-) -> str:
+    request: Request, position: int, notice: Notice, stop: Event, report: Callable[[str], None],
+) -> Generator[Notice | SiteError, None, None]:
     try:
         _wait_for_action(request, f"open {position}", "等待打开公告详情", stop, report)
         reply = _wait(request, "detail", lambda reply: "url" in reply, "等待读取详情链接", stop, report)
-    finally:
-        if not stop.is_set():
-            _wait_for_action(request, "return", "等待返回公告列表", stop, report)
-    return _detail_link(reply.get("url", "")) if reply is not None else ""
+        if reply is None:
+            return
+        link = _detail_link(reply.get("url", ""))
+        if not link:
+            raise SiteError("无法取得有效详情链接。")
+        yield replace(notice, link=link)
+    except SiteError as error:
+        yield error
+    if not stop.is_set():
+        _wait_for_action(request, "return", "等待返回公告列表", stop, report)
 
 
 def _wait_for_action(request: Request, command: str, task: str, stop: Event, report: Callable[[str], None]) -> None:
@@ -109,7 +118,7 @@ def _wait_for_action(request: Request, command: str, task: str, stop: Event, rep
 
 def _read_notices(
     start: date, end: date, max_pages: int, stop: Event, report: Callable[[str], None],
-    open_search: OpenSearch, matches_title: MatchesTitle,
+    open_search: OpenSearch, matches_title: MatchesTitle | None,
 ) -> Generator[SourceEvent, None, None]:
     yield PageProgress(REGION, 1, max_pages)
     if stop.is_set():
@@ -126,23 +135,33 @@ def _read_notices(
             if batch in seen_batches:
                 raise SiteError("翻页后重复返回同一批公告。")
             seen_batches.add(batch)
+            list_available = True
             for position, row in enumerate(page["rows"], 1):
                 if stop.is_set():
                     return
+                location = f"第 {position} 条公告（{row['title']}）"
                 try:
                     notice = _notice(row, start, end, matches_title)
-                    if notice is None:
-                        continue
-                    if not notice.link:
-                        link = _read_detail(request, position, stop, report)
-                        if not link:
-                            raise SiteError("无法取得有效详情链接。")
-                        notice = Notice(notice.title, notice.published, notice.category, link)
                 except SiteError as error:
-                    yield SiteError(f"第 {position} 条公告（{row['title']}） · {error}")
+                    yield SiteError(f"{location} · {error}")
                     continue
-                yield notice
-            if stop.is_set():
+                if notice is None:
+                    continue
+                if notice.link:
+                    yield notice
+                elif matches_title is None:
+                    yield SiteError(f"{location} · 列表缺少详情链接。")
+                elif not list_available:
+                    yield SiteError(f"{location} · 无法返回列表以打开详情。")
+                else:
+                    try:
+                        for event in _read_detail(request, position, notice, stop, report):
+                            yield SiteError(f"{location} · {event}") if isinstance(event, SiteError) else event
+                    except SiteError as error:
+                        # The page snapshot still holds direct links for remaining rows.
+                        yield SiteError(f"{location} · {error}")
+                        list_available = False
+            if stop.is_set() or not list_available:
                 return
             yield PageProgress(REGION, number, max_pages, finished=True)
             if page.get("last") or number == max_pages:

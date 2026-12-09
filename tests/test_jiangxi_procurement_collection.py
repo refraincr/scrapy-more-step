@@ -1,9 +1,13 @@
+import sys
 import unittest
 from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from datetime import date
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event, Thread
+from time import monotonic
 from unittest.mock import patch
 
 from openpyxl import load_workbook
@@ -12,7 +16,7 @@ from procurement_collector import jiangxi_procurement
 from procurement_collector.__main__ import SOURCE_BUILDERS
 from procurement_collector.collection import CollectionSettings, CollectionStatus, run_collection
 from procurement_collector.sources import CollectionSource, Notice, SourceEvent
-from procurement_collector.sunshine_uia import ReaderReply, ReaderRow, Request
+from procurement_collector.sunshine_uia import ReaderReply, ReaderRow, Request, browser_executable, open_reader
 
 
 BASE = "https://zfcg.jxf.gov.cn/maincms-web/articleJx?type=article&id="
@@ -130,3 +134,128 @@ class JiangxiProcurementTests(unittest.TestCase):
             self.assertEqual(result.status, CollectionStatus.PARTIAL)
             self.assertEqual(result.row_count, 1)
             self.assertTrue(any("江西省政府采购网" in log and "已完成 0 页" in log and "安全验证" in log for log in logs))
+
+    def test_keeps_resolved_details_and_list_links_when_return_to_list_fails(self) -> None:
+        @contextmanager
+        def open_search(_url: str) -> Iterator[Request]:
+            replies: dict[str, ReaderReply] = {
+                "search 2026-12-01 2026-12-09": {},
+                "read 1": {"rows": [
+                    row(INTENT),
+                    row("机房升级采购公告", category="采购公告", url=SECOND),
+                    row("另一条机房改造采购公告", category="采购公告"),
+                ], "last": False},
+                "open 1": {},
+                "detail": {"url": FIRST},
+                "return": {"waiting": "列表标签页未恢复"},
+            }
+            yield replies.__getitem__
+
+        logs: list[str] = []
+        with TemporaryDirectory() as directory, patch.object(jiangxi_procurement, "WAIT_SECONDS", 0):
+            settings = CollectionSettings(START, END, 2, Path(directory), keywords=("机房",), model=None)
+            result = run_collection(settings, report=logs.append, sources=[
+                jiangxi_procurement.source(START, END, 2, open_search=open_search),
+            ])
+            self.assertEqual(result.status, CollectionStatus.PARTIAL)
+            self.assertTrue(any("列表标签页未恢复" in log and "已完成 0 页" in log for log in logs))
+            workbook = load_workbook(result.workbook)
+            try:
+                self.assertEqual(result.row_count, 2)
+                sheet = workbook["采集结果"]
+                self.assertEqual(sheet["E2"].value, FIRST)
+                self.assertEqual(sheet["E3"].value, SECOND)
+            finally:
+                workbook.close()
+
+    def test_read_without_keyword_screening_only_uses_links_from_the_list(self) -> None:
+        @contextmanager
+        def open_search(_url: str) -> Iterator[Request]:
+            replies: dict[str, ReaderReply] = {
+                "search 2026-12-01 2026-12-09": {},
+                "read 1": {"rows": [
+                    row(INTENT),
+                    row("机房升级", category="采购公告", url=SECOND),
+                ], "last": True},
+            }
+            yield replies.__getitem__
+
+        events = jiangxi_procurement.source(START, END, 1, open_search=open_search).read()
+        self.assertEqual([event.link for event in events if isinstance(event, Notice)], [SECOND])
+
+
+@unittest.skipUnless(sys.platform == "win32" and browser_executable().is_file(), "需要 Windows 和 Chrome for Testing")
+class JiangxiProcurementBrowserTests(unittest.TestCase):
+    def test_confirms_result_date_and_detail_title_in_the_visible_browser(self) -> None:
+        search = f"""<!doctype html><meta charset="utf-8"><title>江西公告验收页面</title>
+<input placeholder="请选择区划" value="景德镇市">
+<input class="el-range-input" placeholder="开始日期" value="2026-12-01 00:00:00">
+<input class="el-range-input" placeholder="结束日期" value="2026-12-09 23:59:59">
+<button class="megaloscope" onclick="setTimeout(() => cutoff.textContent = '2026-12-09', 850)">搜索</button>
+<div class="conditionwrap_list"><span>共为您找到</span> <span>2</span>
+    <span>条内容，查询日期到</span> <span id="cutoff">2026-12-08</span></div>
+<ul class="contentListUl">
+    <li><div><a href="/maincms-web/articleJx?type=article&amp;id=deadbeef">机房升级</a>
+        <span>2026-12-09 12:00:00</span></div><div>公告类型：采购公告</div></li>
+    <li onclick="window.open('/maincms-web/articleJx?type=article&amp;id=abc123', '_blank')">
+        <div><span>{INTENT}</span> <span>2026-12-09 11:00:00</span></div></li>
+</ul>
+<ul><li class="number active">1</li></ul><button class="btn-next" disabled>下一页</button>
+"""
+        detail = f"""<!doctype html><meta charset="utf-8"><title>公告详情</title>
+<div class="articleTitle">另一条公告</div>
+<script>
+setTimeout(() => document.querySelector('.articleTitle').textContent = '{INTENT}', 1800);
+</script>
+"""
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                html = detail if self.path.startswith("/maincms-web/articleJx?") else search
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(html.encode("utf-8"))
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        stop = Event()
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            origin = f"http://127.0.0.1:{server.server_port}"
+            try:
+                with open_reader(f"{origin}/maincms-web/fullSearchingJx", stop=stop) as request:
+                    request("search 2026-12-01 2026-12-09")
+                    deadline = monotonic() + 12
+                    while monotonic() < deadline:
+                        page = request("read 1")
+                        if "rows" in page:
+                            break
+                        stop.wait(0.15)
+                    else:
+                        self.fail(f"查询结果未刷新：{page}")
+                    first, second = page["rows"]
+                    self.assertEqual(first["category"], "采购公告")
+                    self.assertEqual(first["url"], f"{origin}/maincms-web/articleJx?type=article&id=deadbeef")
+                    self.assertEqual(second["title"], INTENT)
+                    self.assertEqual(second["url"], "")
+
+                    request("open 2")
+                    deadline = monotonic() + 12
+                    saw_unconfirmed_title = False
+                    while monotonic() < deadline:
+                        article = request("detail")
+                        if "本条公告的标题" in article.get("waiting", ""):
+                            saw_unconfirmed_title = True
+                        if "url" in article:
+                            break
+                        stop.wait(0.15)
+                    else:
+                        self.fail(f"详情地址未确认：{article}")
+                    self.assertTrue(saw_unconfirmed_title)
+                    self.assertEqual(article["url"], f"{origin}/maincms-web/articleJx?type=article&id=abc123")
+            finally:
+                server.shutdown()
+                thread.join()
