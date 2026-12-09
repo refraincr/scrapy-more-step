@@ -14,7 +14,7 @@ from urllib.response import addinfourl
 from openpyxl import load_workbook
 
 from procurement_collector import intermediary
-from procurement_collector.collection import CollectionSettings, CollectionStatus, run_collection
+from procurement_collector.collection import CollectionResult, CollectionSettings, CollectionStatus, run_collection
 from procurement_collector.sources import CollectionSource, Notice, SourceEvent
 
 
@@ -47,7 +47,7 @@ def monitoring_page(page: int) -> tuple[str, str]:
 
 
 @contextmanager
-def respond_to_list_requests(*fifth_page_responses: tuple[str, str]) -> Iterator[list[bytes]]:
+def respond_to_five_page_search(*fifth_page_responses: tuple[str, str]) -> Iterator[list[bytes]]:
     responses = iter([*(monitoring_page(page) for page in range(1, 5)), *fifth_page_responses])
     requests: list[bytes] = []
 
@@ -59,6 +59,15 @@ def respond_to_list_requests(*fifth_page_responses: tuple[str, str]) -> Iterator
 
     with patch("procurement_collector.sources.urlopen", open_url):
         yield requests
+
+
+def collect_five_pages(directory: str, messages: list[str], *later_sources: CollectionSource) -> CollectionResult:
+    start, end = date(2026, 12, 7), date(2026, 12, 8)
+    return run_collection(
+        CollectionSettings(start, end, 5, Path(directory), keywords=("监控",), model=None),
+        sources=(intermediary.source(start, end, 5), *later_sources),
+        report=messages.append,
+    )
 
 
 class IntermediaryCollectionTests(unittest.TestCase):
@@ -116,17 +125,12 @@ class IntermediaryCollectionTests(unittest.TestCase):
         self.assertIn("江西省网上中介服务超市 · 景德镇市 · 第 2 页（最多 2 页）", messages)
 
     def test_retries_page_five_after_a_homepage_redirect(self) -> None:
-        start, end = date(2026, 12, 7), date(2026, 12, 8)
         messages: list[str] = []
         with (
             TemporaryDirectory() as directory,
-            respond_to_list_requests((HOME, "<html>首页</html>"), monitoring_page(5)) as requests,
+            respond_to_five_page_search((HOME, "<html>首页</html>"), monitoring_page(5)) as requests,
         ):
-            result = run_collection(
-                CollectionSettings(start, end, 5, Path(directory), keywords=("监控",), model=None),
-                sources=(intermediary.source(start, end, 5),),
-                report=messages.append,
-            )
+            result = collect_five_pages(directory, messages)
 
         self.assertEqual(result.status, CollectionStatus.COMPLETE)
         self.assertEqual(result.row_count, 5)
@@ -135,19 +139,14 @@ class IntermediaryCollectionTests(unittest.TestCase):
         self.assertEqual(messages.count("江西省网上中介服务超市 · 景德镇市 · 第 5 页（最多 5 页）"), 1)
 
     def test_repeated_homepage_redirect_keeps_results_and_continues_other_sources(self) -> None:
-        start, end = date(2026, 12, 7), date(2026, 12, 8)
         homepage = (HOME, "<html>首页</html>")
         messages: list[str] = []
 
         def read_later_source() -> Generator[SourceEvent, None, None]:
-            yield Notice("监控设备采购", end, "采购公告", "https://example.com/notice/1")
+            yield Notice("监控设备采购", date(2026, 12, 8), "采购公告", "https://example.com/notice/1")
 
-        with TemporaryDirectory() as directory, respond_to_list_requests(homepage, homepage) as requests:
-            result = run_collection(
-                CollectionSettings(start, end, 5, Path(directory), keywords=("监控",), model=None),
-                sources=(intermediary.source(start, end, 5), CollectionSource("其他来源", read_later_source)),
-                report=messages.append,
-            )
+        with TemporaryDirectory() as directory, respond_to_five_page_search(homepage, homepage) as requests:
+            result = collect_five_pages(directory, messages, CollectionSource("其他来源", read_later_source))
             with closing(load_workbook(result.workbook)) as workbook:
                 self.assertEqual(
                     [row[0] for row in list(workbook["采集结果"].values)[1:]],
@@ -162,17 +161,12 @@ class IntermediaryCollectionTests(unittest.TestCase):
         )
 
     def test_unparseable_list_without_a_homepage_redirect_keeps_parse_error(self) -> None:
-        start, end = date(2026, 12, 7), date(2026, 12, 8)
         messages: list[str] = []
         with (
             TemporaryDirectory() as directory,
-            respond_to_list_requests((RESULTS, "<html>首页</html>")) as requests,
+            respond_to_five_page_search((RESULTS, "<html>首页</html>")) as requests,
         ):
-            result = run_collection(
-                CollectionSettings(start, end, 5, Path(directory), keywords=("监控",), model=None),
-                sources=(intermediary.source(start, end, 5),),
-                report=messages.append,
-            )
+            result = collect_five_pages(directory, messages)
 
         self.assertEqual(result.status, CollectionStatus.PARTIAL)
         self.assertEqual([json.loads(data)["pageNumber"] for data in requests], [0, 2, 3, 4, 5])
