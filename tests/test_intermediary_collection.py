@@ -1,17 +1,26 @@
 import json
 import unittest
+from collections.abc import Generator, Iterator
+from contextlib import closing, contextmanager
 from datetime import date
+from email.message import Message
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from urllib.request import Request
+from urllib.response import addinfourl
 
 from openpyxl import load_workbook
 
 from procurement_collector import intermediary
 from procurement_collector.collection import CollectionSettings, CollectionStatus, run_collection
+from procurement_collector.sources import CollectionSource, Notice, SourceEvent
 
 
 ORIGIN = "https://jxswszjcs.jxzwfww.gov.cn"
+HOME = f"{ORIGIN}/jx-zjcs-qt/home"
+RESULTS = f"{ORIGIN}/jx-zjcs-pub/api/purchaseNotice/rest"
 
 
 def listing(title: str, published: str, deadline: str, code: str) -> dict[str, str]:
@@ -30,6 +39,26 @@ def result_page(records: list[dict[str, str]], index: int, total_pages: int) -> 
         "code": "200",
         "data": {"purProjectList": {"content": records, "number": index, "totalPages": total_pages}},
     })
+
+
+def monitoring_page(page: int) -> tuple[str, str]:
+    record = listing(f"监控工程 {page}", "2026-12-08", "2026-12-11", f"project-{page}")
+    return RESULTS, result_page([record], page - 1, 5)
+
+
+@contextmanager
+def respond_to_list_requests(*fifth_page_responses: tuple[str, str]) -> Iterator[list[bytes]]:
+    responses = iter([*(monitoring_page(page) for page in range(1, 5)), *fifth_page_responses])
+    requests: list[bytes] = []
+
+    def open_url(request: Request, timeout: float) -> addinfourl:
+        assert isinstance(request.data, bytes)
+        requests.append(request.data)
+        url, body = next(responses)
+        return addinfourl(BytesIO(body.encode()), Message(), url, 200)
+
+    with patch("procurement_collector.sources.urlopen", open_url):
+        yield requests
 
 
 class IntermediaryCollectionTests(unittest.TestCase):
@@ -85,3 +114,69 @@ class IntermediaryCollectionTests(unittest.TestCase):
         self.assertEqual(result.status, CollectionStatus.COMPLETE)
         self.assertEqual(page_numbers, [0, 2])
         self.assertIn("江西省网上中介服务超市 · 景德镇市 · 第 2 页（最多 2 页）", messages)
+
+    def test_retries_page_five_after_a_homepage_redirect(self) -> None:
+        start, end = date(2026, 12, 7), date(2026, 12, 8)
+        messages: list[str] = []
+        with (
+            TemporaryDirectory() as directory,
+            respond_to_list_requests((HOME, "<html>首页</html>"), monitoring_page(5)) as requests,
+        ):
+            result = run_collection(
+                CollectionSettings(start, end, 5, Path(directory), keywords=("监控",), model=None),
+                sources=(intermediary.source(start, end, 5),),
+                report=messages.append,
+            )
+
+        self.assertEqual(result.status, CollectionStatus.COMPLETE)
+        self.assertEqual(result.row_count, 5)
+        self.assertEqual([json.loads(data)["pageNumber"] for data in requests], [0, 2, 3, 4, 5, 5])
+        self.assertEqual(requests[-2], requests[-1])
+        self.assertEqual(messages.count("江西省网上中介服务超市 · 景德镇市 · 第 5 页（最多 5 页）"), 1)
+
+    def test_repeated_homepage_redirect_keeps_results_and_continues_other_sources(self) -> None:
+        start, end = date(2026, 12, 7), date(2026, 12, 8)
+        homepage = (HOME, "<html>首页</html>")
+        messages: list[str] = []
+
+        def read_later_source() -> Generator[SourceEvent, None, None]:
+            yield Notice("监控设备采购", end, "采购公告", "https://example.com/notice/1")
+
+        with TemporaryDirectory() as directory, respond_to_list_requests(homepage, homepage) as requests:
+            result = run_collection(
+                CollectionSettings(start, end, 5, Path(directory), keywords=("监控",), model=None),
+                sources=(intermediary.source(start, end, 5), CollectionSource("其他来源", read_later_source)),
+                report=messages.append,
+            )
+            with closing(load_workbook(result.workbook)) as workbook:
+                self.assertEqual(
+                    [row[0] for row in list(workbook["采集结果"].values)[1:]],
+                    ["监控工程 1", "监控工程 2", "监控工程 3", "监控工程 4", "监控设备采购"],
+                )
+
+        self.assertEqual(result.status, CollectionStatus.PARTIAL)
+        self.assertEqual([json.loads(data)["pageNumber"] for data in requests], [0, 2, 3, 4, 5, 5])
+        self.assertIn(
+            "江西省网上中介服务超市 · 未完成 · 景德镇市 · 第 5 页 · 已完成 4 页 · 列表请求跳转到站点首页",
+            messages,
+        )
+
+    def test_unparseable_list_without_a_homepage_redirect_keeps_parse_error(self) -> None:
+        start, end = date(2026, 12, 7), date(2026, 12, 8)
+        messages: list[str] = []
+        with (
+            TemporaryDirectory() as directory,
+            respond_to_list_requests((RESULTS, "<html>首页</html>")) as requests,
+        ):
+            result = run_collection(
+                CollectionSettings(start, end, 5, Path(directory), keywords=("监控",), model=None),
+                sources=(intermediary.source(start, end, 5),),
+                report=messages.append,
+            )
+
+        self.assertEqual(result.status, CollectionStatus.PARTIAL)
+        self.assertEqual([json.loads(data)["pageNumber"] for data in requests], [0, 2, 3, 4, 5])
+        self.assertIn(
+            "江西省网上中介服务超市 · 未完成 · 景德镇市 · 第 5 页 · 已完成 4 页 · 无法解析采购公告列表",
+            messages,
+        )

@@ -41,7 +41,9 @@ class CollectionSource:
     read_matching: Callable[[MatchesTitle], Generator[SourceEvent, None, None]] | None = None
 
 
-def fetch_text(request: Request) -> str:
+def fetch_text(request: Request, *, validate_url: Callable[[str], None] | None = None) -> str:
     with urlopen(request, timeout=15) as response:
+        if validate_url is not None:
+            validate_url(response.geturl())
         body: bytes = response.read()
         return body.decode(response.headers.get_content_charset() or "utf-8")

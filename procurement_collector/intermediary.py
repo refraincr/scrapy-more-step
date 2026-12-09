@@ -4,7 +4,7 @@ import json
 from collections.abc import Callable, Generator
 from datetime import date, datetime
 from http.client import HTTPException
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from urllib.request import Request
 
 from .sources import CollectionSource, Notice, PageProgress, SiteError, SourceEvent, fetch_text
@@ -12,13 +12,28 @@ from .sources import CollectionSource, Notice, PageProgress, SiteError, SourceEv
 SOURCE = "江西省网上中介服务超市"
 QUERY = "景德镇市"
 ORIGIN = "https://jxswszjcs.jxzwfww.gov.cn"
+HOME_URL = f"{ORIGIN}/jx-zjcs-qt/home"
 NOTICE_URL = f"{ORIGIN}/jx-zjcs-qt/purchaseNotice"
 RESULTS_URL = f"{ORIGIN}/jx-zjcs-pub/api/purchaseNotice/rest"
 
 SendSearchRequest = Callable[[Request], str]
 
 
-def source(start: date, end: date, max_pages: int, *, send: SendSearchRequest = fetch_text) -> CollectionSource:
+class _HomepageRedirect(SiteError):
+    """The list request ended at the site's homepage."""
+
+
+def _reject_homepage(url: str) -> None:
+    address = urlsplit(url)._replace(query="", fragment="").geturl().rstrip("/")
+    if address == HOME_URL:
+        raise _HomepageRedirect("列表请求跳转到站点首页")
+
+
+def _fetch_list(request: Request) -> str:
+    return fetch_text(request, validate_url=_reject_homepage)
+
+
+def source(start: date, end: date, max_pages: int, *, send: SendSearchRequest = _fetch_list) -> CollectionSource:
     return CollectionSource(SOURCE, lambda: _read_notices(start, end, max_pages, send))
 
 
@@ -56,7 +71,10 @@ def _load_page(start: date, end: date, page_number: int, send: SendSearchRequest
         "Accept": "application/json",
     })
     try:
-        body = send(request)
+        try:
+            body = send(request)
+        except _HomepageRedirect:
+            body = send(request)
     except (OSError, HTTPException, UnicodeError) as error:
         raise SiteError(f"无法读取采购公告列表（{error}）") from error
     try:
