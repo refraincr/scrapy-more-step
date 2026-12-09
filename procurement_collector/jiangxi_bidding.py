@@ -26,9 +26,9 @@ def source(_start: date, _end: date, max_pages: int, *, send: SendSearchRequest 
 
 def _read_notices(max_pages: int, send: SendSearchRequest) -> Generator[SourceEvent, None, None]:
     for query in QUERIES:
-        for number in range(1, max_pages + 1):
-            yield PageProgress(query, number, max_pages)
-            records, total = _load_page(query, number, send)
+        for page_number in range(1, max_pages + 1):
+            yield PageProgress(query, page_number, max_pages)
+            records, total_records = _load_page(query, page_number, send)
             for record in records:
                 try:
                     notice = _parse_notice(record)
@@ -36,13 +36,13 @@ def _read_notices(max_pages: int, send: SendSearchRequest) -> Generator[SourceEv
                     yield error
                     continue
                 yield notice
-            yield PageProgress(query, number, max_pages, finished=True)
-            if number * PAGE_SIZE >= total:
+            yield PageProgress(query, page_number, max_pages, finished=True)
+            if page_number * PAGE_SIZE >= total_records:
                 break
 
 
-def _load_page(query: str, number: int, send: SendSearchRequest) -> tuple[list[object], int]:
-    params = urlencode({"noticeType": 2, "keyword": query, "page": number, "size": PAGE_SIZE})
+def _load_page(query: str, page_number: int, send: SendSearchRequest) -> tuple[list[object], int]:
+    params = urlencode({"noticeType": 2, "keyword": query, "page": page_number, "size": PAGE_SIZE})
     request = Request(f"{RESULTS_URL}?{params}", headers={
         "Origin": ORIGIN, "Referer": ENTRY, "Accept": "application/json",
     })
@@ -55,12 +55,12 @@ def _load_page(query: str, number: int, send: SendSearchRequest) -> tuple[list[o
         if response["success"] is not True or response["code"] != "0":
             raise SiteError(f"招标公告列表查询失败（状态 {response['code']}）")
         records = response["data"]["records"]
-        total = response["data"]["total"]
+        total_records = response["data"]["total"]
     except (ValueError, KeyError, TypeError) as error:
         raise SiteError("无法解析招标公告列表") from error
-    if not isinstance(records, list) or type(total) is not int or total < 0:
+    if not isinstance(records, list) or type(total_records) is not int or total_records < 0:
         raise SiteError("招标公告列表的分页数据无效")
-    return records, total
+    return records, total_records
 
 
 def _parse_notice(record: object) -> Notice:
