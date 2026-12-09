@@ -10,11 +10,12 @@ from queue import Empty, Queue
 from threading import Event, Thread
 from tkinter import filedialog, messagebox, ttk
 
+from . import heimao, xindian
 from .collection import CollectionResult, CollectionSettings, run_collection
 from .credentials import forget_model_credential, load_saved_model, save_model_credential
-from .heimao import SOURCE
 from .keywords import load_keywords, save_keywords
 from .model import ModelSettings
+from .sources import CollectionSource
 
 
 class CollectorWindow(ttk.Frame):
@@ -29,8 +30,10 @@ class CollectorWindow(ttk.Frame):
         local_app_data = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
         self.keywords_path = local_app_data / "procurement-notice-collector" / "keywords.txt"
         today = date.today()
-        self.source = tk.BooleanVar(value=True)
-        self.max_pages = tk.StringVar(value="10")
+        self.source_options = {
+            heimao.SOURCE: (tk.BooleanVar(value=True), tk.StringVar(value="10")),
+            xindian.SOURCE: (tk.BooleanVar(value=False), tk.StringVar(value="10")),
+        }
         self.start_date = tk.StringVar(value=(today - timedelta(days=29)).isoformat())
         self.end_date = tk.StringVar(value=today.isoformat())
         self.output_directory = tk.StringVar(value=str(Path.home() / "Documents" / "公告采集"))
@@ -47,11 +50,10 @@ class CollectorWindow(ttk.Frame):
         sources = ttk.LabelFrame(self, text="公告来源", padding=12)
         sources.grid(row=1, column=0, sticky="ew", pady=(0, 10))
         sources.columnconfigure(0, weight=1)
-        ttk.Checkbutton(sources, text=SOURCE, variable=self.source).grid(row=0, column=0, sticky="w")
-        ttk.Label(sources, text="最多页数").grid(row=0, column=1, padx=(0, 8))
-        ttk.Spinbox(sources, from_=1, to=float("inf"), textvariable=self.max_pages, width=8).grid(
-            row=0, column=2
-        )
+        for row, (name, (selected, max_pages)) in enumerate(self.source_options.items()):
+            ttk.Checkbutton(sources, text=name, variable=selected).grid(row=row, column=0, sticky="w")
+            ttk.Label(sources, text="最多页数").grid(row=row, column=1, padx=(0, 8))
+            ttk.Spinbox(sources, from_=1, to=float("inf"), textvariable=max_pages, width=8).grid(row=row, column=2)
 
         settings = ttk.LabelFrame(self, text="日期和输出", padding=12)
         settings.grid(row=2, column=0, sticky="ew", pady=(0, 10))
@@ -202,7 +204,8 @@ class CollectorWindow(ttk.Frame):
         editor.focus_set()
 
     def _start(self) -> None:
-        if not self.source.get():
+        selected_sources = {name: pages for name, (selected, pages) in self.source_options.items() if selected.get()}
+        if not selected_sources:
             messagebox.showerror("采集设置", "请选择公告来源。", parent=self)
             return
         try:
@@ -211,11 +214,16 @@ class CollectorWindow(ttk.Frame):
         except ValueError:
             messagebox.showerror("采集设置", "请输入有效的开始和结束日期（YYYY-MM-DD）。", parent=self)
             return
-        try:
-            max_pages = int(self.max_pages.get().strip())
-        except ValueError:
-            messagebox.showerror("采集设置", "最多页数必须是正整数。", parent=self)
-            return
+        page_limits: dict[str, int] = {}
+        for name, pages in selected_sources.items():
+            try:
+                limit = int(pages.get().strip())
+                if limit < 1:
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror("采集设置", f"{name}的最多页数必须是正整数。", parent=self)
+                return
+            page_limits[name] = limit
         output = self.output_directory.get().strip()
         if not output:
             messagebox.showerror("采集设置", "请选择输出文件夹。", parent=self)
@@ -225,7 +233,7 @@ class CollectorWindow(ttk.Frame):
             return
         try:
             settings = CollectionSettings(
-                start, end, max_pages, Path(output).expanduser(),
+                start, end, max(page_limits.values()), Path(output).expanduser(),
                 keywords=keywords,
                 model=self.model_settings if self.model_enabled.get() else None,
             )
@@ -245,7 +253,13 @@ class CollectorWindow(ttk.Frame):
         self.log.configure(state="disabled")
         if settings.model is not None and not settings.model.api_key:
             self._log("尚未设置模型密钥，初筛命中将进入「待复核」。")
-        Thread(target=self._collect, args=(settings, stop), daemon=True).start()
+        sources: list[CollectionSource] = []
+        if heimao.SOURCE in page_limits:
+            heimao_pages = page_limits[heimao.SOURCE]
+            sources.append(CollectionSource(heimao.SOURCE, lambda: heimao.read_notices(heimao.fetch_html, heimao_pages)))
+        if xindian.SOURCE in page_limits:
+            sources.append(xindian.source(start, page_limits[xindian.SOURCE]))
+        Thread(target=self._collect, args=(settings, sources, stop), daemon=True).start()
         self.after(100, self._poll)
 
     def _interrupt(self) -> None:
@@ -255,9 +269,9 @@ class CollectorWindow(ttk.Frame):
             self.status.set("中断中")
             self._log("已请求中断，正在保存已取得的结果。")
 
-    def _collect(self, settings: CollectionSettings, stop: Event) -> None:
+    def _collect(self, settings: CollectionSettings, sources: list[CollectionSource], stop: Event) -> None:
         try:
-            self.events.put(run_collection(settings, report=self.events.put, stop=stop))
+            self.events.put(run_collection(settings, report=self.events.put, sources=sources, stop=stop))
         except Exception as error:
             self.events.put(error)
 
