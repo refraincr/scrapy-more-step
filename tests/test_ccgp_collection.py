@@ -16,11 +16,13 @@ SOURCE = "中国政府采购网"
 DETAILS = "https://www.ccgp.gov.cn/cggg/dfgg"
 
 
-def listing(link: str, title: str, published: str, category: str, region: str = "江西") -> str:
+def listing(
+    link: str, title: str, published: str, category: str, region: str = "江西", *, summary: str = "景德镇，监控设备",
+) -> str:
     return f"""
     <li>
         <a href="{link}">{title}</a>
-        <p>景德镇，监控设备</p>
+        <p>{summary}</p>
         <span>{published} | 采购人：采购单位 | 代理机构：代理单位<br>
         <strong>{category}</strong> | <a href="javascript:void(0)">{region}</a> | <strong>货物类</strong></span>
     </li>
@@ -41,7 +43,10 @@ class CcgpCollectionTests(unittest.TestCase):
         second = f"{DETAILS}/gzgg/t2.htm"
         pages = {
             "1": results([
-                listing(first, "景德镇视频<span>监</span>控采购结果", "2026.12.08 23:59:59", "中标公告"),
+                listing(
+                    first, "景德镇视频<span>监</span>控采购结果", "2026.12.08 23:59:59", "中标公告",
+                    summary="景德镇，监控设备。软件提示为‘您的访问过于频繁’。",
+                ),
                 listing(f"{DETAILS}/qtgg/t3.htm", "景德镇办公家具采购", "2026.12.08 09:00:00", "其他公告"),
                 listing(f"{DETAILS}/qtgg/t4.htm", "监控更新", "2026.12.06 23:59:59", "其他公告"),
             ], 42),
@@ -109,6 +114,37 @@ class CcgpCollectionTests(unittest.TestCase):
 
         self.assertEqual(result.status, CollectionStatus.COMPLETE)
         self.assertEqual(result.row_count, 1)
+
+    def test_reports_missing_search_results_when_the_site_reports_hits(self) -> None:
+        day = date(2026, 12, 8)
+        messages: list[str] = []
+        with TemporaryDirectory() as directory:
+            result = run_collection(
+                CollectionSettings(day, day, 1, Path(directory), model=None),
+                sources=(ccgp.source(day, day, 1, fetch=lambda _request: results([], 42)),),
+                report=messages.append,
+            )
+
+        self.assertEqual(result.status, CollectionStatus.PARTIAL)
+        self.assertTrue(any("搜索页报告有公告，但结果列表为空" in message for message in messages))
+
+    def test_skips_malformed_detail_url_and_exports_later_announcement(self) -> None:
+        day = date(2026, 12, 8)
+        page = results([
+            listing("https://[bad", "监控采购", "2026.12.08 10:00:00", "询价公告"),
+            listing(f"{DETAILS}/xjgg/t8.htm", "监控设备采购", "2026.12.08 09:00:00", "询价公告"),
+        ], 2)
+        messages: list[str] = []
+        with TemporaryDirectory() as directory:
+            result = run_collection(
+                CollectionSettings(day, day, 1, Path(directory), keywords=("监控",), model=None),
+                sources=(ccgp.source(day, day, 1, fetch=lambda _request: page),),
+                report=messages.append,
+            )
+
+        self.assertEqual(result.status, CollectionStatus.PARTIAL)
+        self.assertEqual(result.row_count, 1)
+        self.assertTrue(any("已跳过一条公告 · 采购公告详情链接无效" in message for message in messages))
 
     def test_rate_limit_preserves_previous_page_and_reports_incomplete_source(self) -> None:
         day = date(2026, 12, 8)

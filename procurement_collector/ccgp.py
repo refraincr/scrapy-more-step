@@ -14,7 +14,7 @@ from .sources import CollectionSource, Notice, PageProgress, SiteError, SourceEv
 
 SOURCE = "中国政府采购网"
 SEARCH_URL = "https://search.ccgp.gov.cn/bxsearch"
-KEYWORD = "景德镇"
+FULL_TEXT_QUERY = "景德镇"
 PAGE_SIZE = 20
 RESULT_COUNT = re.compile(r"共\s*找到\s*(\d+)\s*条")
 PUBLISHED_DATE = re.compile(r"^([0-9]{4}[.\-][0-9]{2}[.\-][0-9]{2})(?=\s|\||$)")
@@ -26,7 +26,7 @@ def source(start: date, end: date, max_pages: int, *, fetch: FetchSearchPage = f
 
 
 def _read_notices(start: date, end: date, max_pages: int, fetch: FetchSearchPage) -> Generator[SourceEvent, None, None]:
-    query = f"{KEYWORD}（全文）"
+    query = f"{FULL_TEXT_QUERY}（全文）"
     for page in range(1, max_pages + 1):
         yield PageProgress(query, page, max_pages)
         entries, total = _load_page(start, end, page, fetch)
@@ -43,7 +43,7 @@ def _read_notices(start: date, end: date, max_pages: int, fetch: FetchSearchPage
 def _load_page(start: date, end: date, page: int, fetch: FetchSearchPage) -> tuple[list[Tag], int | None]:
     params = urlencode({
         "searchtype": 2, "page_index": page, "bidSort": 0, "buyerName": "", "projectId": "",
-        "pinMu": 0, "bidType": 0, "dbselect": "bidx", "kw": KEYWORD,
+        "pinMu": 0, "bidType": 0, "dbselect": "bidx", "kw": FULL_TEXT_QUERY,
         "start_time": start.isoformat().replace("-", ":"), "end_time": end.isoformat().replace("-", ":"),
         "timeType": 6, "displayZone": "", "zoneId": "", "pppStatus": 0, "agentName": "",
     })
@@ -53,17 +53,19 @@ def _load_page(start: date, end: date, page: int, fetch: FetchSearchPage) -> tup
     except (OSError, HTTPException, UnicodeError) as error:
         raise SiteError(f"无法读取采购公告搜索结果（{error}）") from error
     soup = BeautifulSoup(html, "html.parser")
-    page_text = soup.get_text(" ", strip=True)
-    if "您的访问过于频繁" in page_text:
+    if soup.title is not None and "频繁访问" in soup.title.get_text(strip=True):
         raise SiteError("站点提示访问过于频繁，请稍后重试")
-    count = RESULT_COUNT.search(page_text)
+    count = RESULT_COUNT.search(soup.get_text(" ", strip=True))
     total = int(count[1]) if count is not None else None
     listing = soup.select_one(".vT-srch-result-list-bid")
     if listing is None:
         if total == 0:
             return [], total
         raise SiteError("无法识别采购公告搜索结果页")
-    return list(listing.select(":scope > li")), total
+    entries = list(listing.select(":scope > li"))
+    if not entries and total is not None and (page - 1) * PAGE_SIZE < total:
+        raise SiteError("搜索页报告有公告，但结果列表为空")
+    return entries, total
 
 
 def _parse_notice(entry: Tag) -> Notice:
@@ -72,9 +74,15 @@ def _parse_notice(entry: Tag) -> Notice:
         raise SiteError("采购公告缺少标题或详情链接")
     title = anchor.get_text().strip()
     href = anchor.get("href")
-    link = urljoin(SEARCH_URL, href.strip()) if isinstance(href, str) and href.strip() else ""
-    if not title or not link or urlsplit(link).scheme not in {"http", "https"}:
+    if not title or not isinstance(href, str) or not href.strip():
         raise SiteError("采购公告缺少标题或详情链接")
+    try:
+        link = urljoin(SEARCH_URL, href.strip())
+        destination = urlsplit(link)
+    except ValueError as error:
+        raise SiteError(f"采购公告详情链接无效（{title}）") from error
+    if destination.scheme not in {"http", "https"} or not destination.hostname:
+        raise SiteError(f"采购公告详情链接无效（{title}）")
 
     metadata = entry.select_one(":scope > span")
     published = PUBLISHED_DATE.match(metadata.get_text(strip=True)) if metadata is not None else None
