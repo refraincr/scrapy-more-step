@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import tkinter as tk
+from collections.abc import Callable
 from datetime import date, timedelta
 from pathlib import Path
 from queue import Empty, Queue
@@ -16,6 +17,16 @@ from .credentials import forget_model_credential, load_saved_model, save_model_c
 from .keywords import load_keywords, save_keywords
 from .model import ModelSettings
 from .sources import CollectionSource
+
+
+def _heimao_source(_start: date, max_pages: int) -> CollectionSource:
+    return CollectionSource(heimao.SOURCE, lambda: heimao.read_notices(heimao.fetch_html, max_pages))
+
+
+SOURCE_BUILDERS: dict[str, Callable[[date, int], CollectionSource]] = {
+    heimao.SOURCE: _heimao_source,
+    xindian.SOURCE: xindian.source,
+}
 
 
 class CollectorWindow(ttk.Frame):
@@ -31,8 +42,8 @@ class CollectorWindow(ttk.Frame):
         self.keywords_path = local_app_data / "procurement-notice-collector" / "keywords.txt"
         today = date.today()
         self.source_options = {
-            heimao.SOURCE: (tk.BooleanVar(value=True), tk.StringVar(value="10")),
-            xindian.SOURCE: (tk.BooleanVar(value=False), tk.StringVar(value="10")),
+            name: (tk.BooleanVar(value=name == heimao.SOURCE), tk.StringVar(value="10"))
+            for name in SOURCE_BUILDERS
         }
         self.start_date = tk.StringVar(value=(today - timedelta(days=29)).isoformat())
         self.end_date = tk.StringVar(value=today.isoformat())
@@ -253,12 +264,7 @@ class CollectorWindow(ttk.Frame):
         self.log.configure(state="disabled")
         if settings.model is not None and not settings.model.api_key:
             self._log("尚未设置模型密钥，初筛命中将进入「待复核」。")
-        sources: list[CollectionSource] = []
-        if heimao.SOURCE in page_limits:
-            heimao_pages = page_limits[heimao.SOURCE]
-            sources.append(CollectionSource(heimao.SOURCE, lambda: heimao.read_notices(heimao.fetch_html, heimao_pages)))
-        if xindian.SOURCE in page_limits:
-            sources.append(xindian.source(start, page_limits[xindian.SOURCE]))
+        sources = [SOURCE_BUILDERS[name](start, limit) for name, limit in page_limits.items()]
         Thread(target=self._collect, args=(settings, sources, stop), daemon=True).start()
         self.after(100, self._poll)
 
