@@ -7,7 +7,7 @@ import tkinter as tk
 from datetime import date, timedelta
 from pathlib import Path
 from queue import Empty, Queue
-from threading import Thread
+from threading import Event, Thread
 from tkinter import filedialog, messagebox, ttk
 
 from .collection import CollectionResult, CollectionSettings, run_collection
@@ -25,6 +25,7 @@ class CollectorWindow(ttk.Frame):
         self.rowconfigure(4, weight=1)
         self.events: Queue[str | CollectionResult | Exception] = Queue()
         self.result: Path | None = None
+        self.stop: Event | None = None
         local_app_data = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
         self.keywords_path = local_app_data / "procurement-notice-collector" / "keywords.txt"
         today = date.today()
@@ -72,6 +73,8 @@ class CollectorWindow(ttk.Frame):
         actions.grid(row=3, column=0, sticky="w", pady=(0, 10))
         self.start_button = ttk.Button(actions, text="开始采集", command=self._start)
         self.start_button.pack(side="left")
+        self.stop_button = ttk.Button(actions, text="中断采集", command=self._interrupt, state="disabled")
+        self.stop_button.pack(side="left", padx=(8, 0))
         self.open_button = ttk.Button(actions, text="打开结果", command=self._open_result, state="disabled")
         self.open_button.pack(side="left", padx=8)
         ttk.Button(actions, text="关键词设置", command=self._edit_keywords).pack(side="left")
@@ -231,7 +234,10 @@ class CollectorWindow(ttk.Frame):
             return
 
         self.result = None
+        stop = Event()
+        self.stop = stop
         self.start_button.configure(state="disabled")
+        self.stop_button.configure(state="normal")
         self.open_button.configure(state="disabled")
         self.status.set("采集中")
         self.log.configure(state="normal")
@@ -239,12 +245,19 @@ class CollectorWindow(ttk.Frame):
         self.log.configure(state="disabled")
         if settings.model is not None and not settings.model.api_key:
             self._log("尚未设置模型密钥，初筛命中将进入「待复核」。")
-        Thread(target=self._collect, args=(settings,), daemon=True).start()
+        Thread(target=self._collect, args=(settings, stop), daemon=True).start()
         self.after(100, self._poll)
 
-    def _collect(self, settings: CollectionSettings) -> None:
+    def _interrupt(self) -> None:
+        if self.stop is not None:
+            self.stop.set()
+            self.stop_button.configure(state="disabled")
+            self.status.set("中断中")
+            self._log("已请求中断，正在保存已取得的结果。")
+
+    def _collect(self, settings: CollectionSettings, stop: Event) -> None:
         try:
-            self.events.put(run_collection(settings, report=self.events.put))
+            self.events.put(run_collection(settings, report=self.events.put, stop=stop))
         except Exception as error:
             self.events.put(error)
 
@@ -255,10 +268,12 @@ class CollectorWindow(ttk.Frame):
                 if isinstance(event, str):
                     self._log(event)
                     continue
+                self.stop = None
+                self.stop_button.configure(state="disabled")
                 self.start_button.configure(state="normal")
                 if isinstance(event, CollectionResult):
                     self.result = event.workbook
-                    self.status.set("完成" if event.complete else "未完成")
+                    self.status.set(event.status.value)
                     self.open_button.configure(state="normal")
                 else:
                     self.status.set("失败")

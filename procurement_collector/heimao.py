@@ -1,8 +1,7 @@
 """Read the public 黑猫 electronic procurement search results."""
 
 import re
-from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from collections.abc import Callable, Generator
 from datetime import date
 from http.client import HTTPException
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit, urlunsplit
@@ -11,6 +10,8 @@ from urllib.request import Request, urlopen
 from bs4 import BeautifulSoup
 from bs4.element import Tag
 
+from .sources import Notice, PageProgress, SiteError, SourceEvent
+
 SOURCE = "黑猫电子招采"
 QUERY = "景德镇"
 HOST = "www.hmjtztb.com"
@@ -18,18 +19,6 @@ SEARCH_URL = f"https://{HOST}/search.jspx?{urlencode({'q': QUERY})}"
 
 FetchHtml = Callable[[str], str]
 PUBLICATION_DATE = re.compile(r"发布时间\s*[：:]\s*(\d{4}-\d{2}-\d{2})")
-
-
-class SiteError(Exception):
-    """The source did not return the expected notice or search page."""
-
-
-@dataclass(frozen=True)
-class Notice:
-    title: str
-    published: date
-    category: str
-    link: str
 
 
 def fetch_html(url: str) -> str:
@@ -72,13 +61,11 @@ def _parse_notice(row: Tag, page_url: str) -> Notice:
     )
 
 
-def read_notices(
-    fetch: FetchHtml, max_pages: int, report: Callable[[str], None]
-) -> Iterator[Notice | SiteError]:
+def read_notices(fetch: FetchHtml, max_pages: int) -> Generator[SourceEvent, None, None]:
     url = SEARCH_URL
     visited = set()
     for page_number in range(1, max_pages + 1):
-        report(f"{SOURCE} · {QUERY} · 第 {page_number} 页（最多 {max_pages} 页）")
+        yield PageProgress(QUERY, page_number, max_pages)
         visited.add(url)
         page = _load(fetch, url)
         listings = page.select_one(".res_list .List2 > ul")
@@ -91,6 +78,7 @@ def read_notices(
                 yield error
             else:
                 yield notice
+        yield PageProgress(QUERY, page_number, max_pages, finished=True)
 
         if page_number == max_pages:
             break
