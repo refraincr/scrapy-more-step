@@ -30,5 +30,7 @@ SourceEvent = Notice | PageProgress | SiteError
 
 @dataclass(frozen=True)
 class CollectionSource:
+    """Report each page before reading it and again after reading its notices."""
+
     name: str
     read: Callable[[], Generator[SourceEvent, None, None]]

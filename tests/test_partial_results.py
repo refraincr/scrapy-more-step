@@ -84,6 +84,11 @@ class PartialResultsTest(TestCase):
             reads.append("乙站第 1 页")
             yield PageProgress("景德镇", 1, 1)
 
+        def sources() -> Generator[CollectionSource, None, None]:
+            yield CollectionSource("甲站", first)
+            reads.append("乙站已准备")
+            yield CollectionSource("乙站", later)
+
         def report(message: str) -> None:
             messages.append(message)
             if message == "甲站 · 珠山区 · 第 2 页（最多 2 页）":
@@ -92,7 +97,7 @@ class PartialResultsTest(TestCase):
         with TemporaryDirectory() as directory:
             result = run_collection(
                 CollectionSettings(PUBLISHED, PUBLISHED, 2, Path(directory), keywords=("监控",), model=None),
-                sources=(CollectionSource("甲站", first), CollectionSource("乙站", later)),
+                sources=sources(),
                 report=report,
                 stop=stop,
             )
@@ -149,3 +154,34 @@ class PartialResultsTest(TestCase):
                     ("监控维护采购公告", PUBLISHED, "甲站", "采购公告", review_link, "待复核", "模型请求超时"),
                 ])
         self.assertTrue(any("甲站 · 景德镇 · 第 1 页" in message for message in messages if "已中断" in message))
+
+    def test_interrupt_still_exports_if_the_source_fails_to_close(self) -> None:
+        stop = Event()
+        messages: list[str] = []
+
+        def source() -> Generator[SourceEvent, None, None]:
+            try:
+                yield PageProgress("景德镇", 1, 2)
+                yield Notice("监控设备采购公告", PUBLISHED, "采购公告", LINK)
+                yield PageProgress("景德镇", 1, 2, finished=True)
+                yield PageProgress("景德镇", 2, 2)
+            finally:
+                raise OSError("连接关闭失败")
+
+        def report(message: str) -> None:
+            messages.append(message)
+            if message == "甲站 · 景德镇 · 第 2 页（最多 2 页）":
+                stop.set()
+
+        with TemporaryDirectory() as directory:
+            result = run_collection(
+                CollectionSettings(PUBLISHED, PUBLISHED, 2, Path(directory), keywords=("监控",), model=None),
+                sources=(CollectionSource("甲站", source),),
+                report=report,
+                stop=stop,
+            )
+            self.assertEqual(result.status, "中断")
+            with closing(load_workbook(result.workbook)) as workbook:
+                self.assertEqual(workbook["采集结果"]["E2"].value, LINK)
+
+        self.assertTrue(any("连接关闭失败" in message for message in messages))

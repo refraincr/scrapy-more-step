@@ -1,7 +1,6 @@
 """Run one collection and export the results and pending reviews."""
 
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime
 from enum import StrEnum
@@ -73,10 +72,10 @@ class _SourceProgress:
     failed: bool = False
 
     @property
-    def location(self) -> str:
+    def page_location(self) -> str:
         if self.page is None:
-            return self.source.name
-        return f"{self.source.name} · {self.page.query} · 第 {self.page.number} 页"
+            return "尚未开始读取页面"
+        return f"{self.page.query} · 第 {self.page.number} 页"
 
     def read(self, report: Callable[[str], None], stop: Event) -> Iterator[Notice]:
         try:
@@ -84,7 +83,7 @@ class _SourceProgress:
         except Exception as error:
             self._report_failure(error, report)
             return
-        with closing(events):
+        try:
             while not stop.is_set():
                 try:
                     event = next(events)
@@ -100,20 +99,23 @@ class _SourceProgress:
                     if event.finished:
                         self.completed_pages += 1
                     else:
-                        report(f"{self.location}（最多 {event.max_pages} 页）")
+                        report(f"{self.source.name} · {self.page_location}（最多 {event.max_pages} 页）")
                 elif isinstance(event, SiteError):
                     self._report_failure(event, report, " · 已跳过一条公告")
                 else:
                     yield event
+        finally:
+            try:
+                events.close()
+            except Exception as error:
+                self._report_failure(error, report, " · 关闭站点读取失败")
 
     def _report_failure(self, error: Exception, report: Callable[[str], None], detail: str = "") -> None:
         self.failed = True
         reason = str(error) or type(error).__name__
-        if self.page is None:
-            position = "尚未开始读取页面"
-        else:
-            position = f"{self.page.query} · 第 {self.page.number} 页"
-        report(f"{self.source.name} · 未完成 · {position} · 已完成 {self.completed_pages} 页{detail} · {reason}")
+        report(
+            f"{self.source.name} · 未完成 · {self.page_location} · 已完成 {self.completed_pages} 页{detail} · {reason}"
+        )
 
 
 def run_collection(
@@ -137,8 +139,10 @@ def run_collection(
     progress: _SourceProgress | None = None
     if sources is None:
         sources = (CollectionSource(SOURCE, lambda: read_notices(fetch, settings.max_pages)),)
-    for source in sources:
-        if stop.is_set():
+    source_iterator = iter(sources)
+    while not stop.is_set():
+        source = next(source_iterator, None)
+        if source is None or stop.is_set():
             break
         progress = _SourceProgress(source)
         for notice in progress.read(report, stop):
@@ -165,7 +169,10 @@ def run_collection(
         if progress is None:
             report("采集已中断 · 尚未开始读取公告来源")
         else:
-            report(f"采集已中断 · {progress.location} · 已完成 {progress.completed_pages} 页")
+            report(
+                f"采集已中断 · {progress.source.name} · {progress.page_location}"
+                f" · 已完成 {progress.completed_pages} 页"
+            )
     report(f"已导出 {len(rows)} 条结果（{status}） · {output}")
     return CollectionResult(output, len(rows), collection_status)
 
