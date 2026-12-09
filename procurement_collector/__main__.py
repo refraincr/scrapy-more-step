@@ -11,7 +11,7 @@ from queue import Empty, Queue
 from threading import Event, Thread
 from tkinter import filedialog, messagebox, ttk
 
-from . import heimao, intermediary, jiangxi_bidding, jiangxi_emall, xindian
+from . import ccgp, heimao, intermediary, jiangxi_bidding, jiangxi_emall, xindian
 from .collection import CollectionResult, CollectionSettings, run_collection
 from .credentials import forget_model_credential, load_saved_model, save_model_credential
 from .keywords import load_keywords, save_keywords
@@ -29,6 +29,7 @@ SOURCE_BUILDERS: dict[str, Callable[[date, date, int], CollectionSource]] = {
     intermediary.SOURCE: intermediary.source,
     jiangxi_bidding.SOURCE: jiangxi_bidding.source,
     jiangxi_emall.SOURCE: jiangxi_emall.source,
+    ccgp.SOURCE: ccgp.source,
 }
 
 
