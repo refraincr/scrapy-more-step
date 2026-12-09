@@ -5,12 +5,12 @@ from collections.abc import Callable, Generator
 from datetime import date
 from http.client import HTTPException
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit, urlunsplit
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
 from bs4 import BeautifulSoup
 from bs4.element import Tag
 
-from .sources import Notice, PageProgress, SiteError, SourceEvent
+from .sources import Notice, PageProgress, SiteError, SourceEvent, fetch_text
 
 SOURCE = "黑猫电子招采"
 QUERY = "景德镇"
@@ -23,9 +23,7 @@ PUBLICATION_DATE = re.compile(r"发布时间\s*[：:]\s*(\d{4}-\d{2}-\d{2})")
 
 def fetch_html(url: str) -> str:
     request = Request(url, headers={"User-Agent": "ProcurementNoticeCollector/0.1"})
-    with urlopen(request, timeout=15) as response:
-        body: bytes = response.read()
-        return body.decode(response.headers.get_content_charset() or "utf-8")
+    return fetch_text(request)
 
 
 def _site_link(page_url: str, href: str) -> str:

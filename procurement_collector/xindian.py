@@ -5,11 +5,11 @@ from collections.abc import Callable, Generator
 from datetime import date, datetime
 from http.client import HTTPException
 from urllib.parse import quote, urlencode, urljoin, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
 from bs4 import BeautifulSoup
 
-from .sources import CollectionSource, Notice, PageProgress, SiteError, SourceEvent
+from .sources import CollectionSource, Notice, PageProgress, SiteError, SourceEvent, fetch_text
 
 SOURCE = "新点电子交易平台"
 QUERY = "景德镇"
@@ -35,13 +35,7 @@ CATEGORIES = {
 SendSearchRequest = Callable[[Request], str]
 
 
-def _send(request: Request) -> str:
-    with urlopen(request, timeout=15) as response:
-        body: bytes = response.read()
-        return body.decode(response.headers.get_content_charset() or "utf-8")
-
-
-def source(start: date, max_pages: int, *, send: SendSearchRequest = _send) -> CollectionSource:
+def source(start: date, max_pages: int, *, send: SendSearchRequest = fetch_text) -> CollectionSource:
     return CollectionSource(SOURCE, lambda: _read_notices(start, max_pages, send))
 
 

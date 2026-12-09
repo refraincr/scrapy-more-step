@@ -1,8 +1,9 @@
-"""Notices and page progress reported by a collection source."""
+"""Shared collection source contracts and HTTP request handling."""
 
 from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from datetime import date
+from urllib.request import Request, urlopen
 
 
 class SiteError(Exception):
@@ -34,3 +35,9 @@ class CollectionSource:
 
     name: str
     read: Callable[[], Generator[SourceEvent, None, None]]
+
+
+def fetch_text(request: Request) -> str:
+    with urlopen(request, timeout=15) as response:
+        body: bytes = response.read()
+        return body.decode(response.headers.get_content_charset() or "utf-8")
