@@ -26,6 +26,8 @@ internal sealed partial class SunshineReader
         private HashSet<string> tabsBeforeDetail;
         private string detailTab;
         private Row detailRow;
+        private bool detailInListTab;
+        private bool backInvoked;
 
         private sealed class Row
         {
@@ -115,8 +117,8 @@ internal sealed partial class SunshineReader
                 .FirstOrDefault(Blocked.IsMatch);
             if (restriction != null)
                 return Wait("站点提示 " + restriction);
-            if (command.Length == 1 && command[0] == "detail")
-                return ReadDetail(window, document, nodes);
+            if (command[0] == "detail" && (command.Length == 1 || (command.Length == 2 && command[1] == "projects")))
+                return ReadDetail(window, document, nodes, command.Length == 2);
 
             int number;
             if (command.Length != 2 || !int.TryParse(command[1], out number) || number < 1)
@@ -387,32 +389,43 @@ internal sealed partial class SunshineReader
                 return new { error = "打开详情前无法确认公告列表标签页。" };
             tabsBeforeDetail = new HashSet<string>(tabs.Select(TabKey));
             detailTab = null;
+            detailInListTab = false;
+            backInvoked = false;
             detailRow = result.Rows[position - 1];
             if (!Invoke(detailRow.Element))
                 return new { error = "公告行没有可调用的详情入口。" };
             return new { };
         }
 
-        private object ReadDetail(AutomationElement window, AutomationElement document, AutomationElement[] nodes)
+        private object ReadDetail(AutomationElement window, AutomationElement document, AutomationElement[] nodes,
+                                  bool readProjects)
         {
-            var address = DetailAddress(CachedValue(document));
+            string documentAddress = CachedValue(document);
             var active = SelectedTab(window);
             if (active == null || tabsBeforeDetail == null || detailRow == null || IsList(document))
                 return Wait("公告详情页尚未打开");
+            Uri visibleAddress;
+            if (Uri.TryCreate(documentAddress, UriKind.Absolute, out visibleAddress) && !chrome.SameOrigin(visibleAddress))
+                return Wait("公告详情页尚未显示本站内容");
             string key = TabKey(active);
             if (key != listTab && tabsBeforeDetail.Contains(key))
                 return Wait("无法确认当前标签页由本条公告打开");
             var headline = ByClass(nodes, "articleTitle");
             if (headline == null || NormalizeTitle(Text(headline)) != NormalizeTitle(detailRow.title))
                 return Wait("详情页尚未显示本条公告的标题");
-            detailTab = key == listTab ? null : key;
+            detailInListTab = key == listTab;
+            detailTab = detailInListTab ? null : key;
+            var address = DetailAddress(documentAddress);
             string url = address == null ? "" : address.AbsoluteUri;
-            if (!detailRow.title.Contains("采购意向"))
+            if (!readProjects)
                 return new { url = url };
             var body = ByClass(nodes, "articleMsg");
-            if (body == null || !TextNodes(Descendants(body)).Any(node => Name(node).Length > 0))
+            if (body == null)
                 return Wait("公告详情尚未加载采购意向正文");
-            return new { url = url, projects = ReadProjectNames(body).Distinct().ToArray() };
+            var projects = ReadProjectNames(body).Distinct().ToArray();
+            if (projects.Length == 0)
+                return Wait("详情中未读到采购项目名称");
+            return new { url = url, projects = projects };
         }
 
         private static IEnumerable<string> ReadProjectNames(AutomationElement body)
@@ -463,8 +476,8 @@ internal sealed partial class SunshineReader
                 return Wait("等待公告列表显示");
             if (!IsList(document))
             {
-                if (DetailAddress(CachedValue(document)) != null)
-                    Invoke(window.FindFirst(TreeScope.Descendants,
+                if (!backInvoked && (detailInListTab || DetailAddress(CachedValue(document)) != null))
+                    backInvoked = Invoke(window.FindFirst(TreeScope.Descendants,
                         new PropertyCondition(AutomationElement.AutomationIdProperty, "view_1001")));
                 return Wait("正在从详情返回公告列表");
             }

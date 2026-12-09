@@ -65,7 +65,7 @@ class JiangxiProcurementTests(unittest.TestCase):
                 nonlocal position
                 if command.startswith("open "):
                     position = command
-                if command == "detail":
+                if command == "detail projects":
                     projects = ["办公桌椅", "机房改造"] if position == "open 1" else ["办公桌椅"]
                     return {"url": FIRST if position == "open 1" else "", "projects": projects}
                 return replies[command]
@@ -117,7 +117,7 @@ class JiangxiProcurementTests(unittest.TestCase):
                 nonlocal position
                 if command.startswith("open "):
                     position = command
-                if command == "detail":
+                if command in ("detail", "detail projects"):
                     if position == "open 4":
                         return {"url": FIRST, "projects": ["机房改造"]}
                     return {"waiting": "站点尚未显示详情"}
@@ -159,7 +159,7 @@ class JiangxiProcurementTests(unittest.TestCase):
                     row("机房升级", category="采购公告", url=FIRST),
                 ], "last": True},
                 "open 2": {},
-                "detail": {"url": SECOND, "projects": ["  "]},
+                "detail projects": {"url": SECOND, "projects": ["  "]},
                 "return": {},
             }
 
@@ -188,7 +188,7 @@ class JiangxiProcurementTests(unittest.TestCase):
                 "search 2026-12-01 2026-12-09": {},
                 "read 1": {"rows": [row(INTENT, url=FIRST)], "last": True},
                 "open 1": {},
-                "detail": {"url": FIRST, "projects": ["办公桌椅", "机房家具", "监控平台维护", "机房改造"]},
+                "detail projects": {"url": FIRST, "projects": ["办公桌椅", "机房家具", "监控平台维护", "机房改造"]},
                 "return": {},
             }
             yield replies.__getitem__
@@ -256,7 +256,7 @@ class JiangxiProcurementTests(unittest.TestCase):
                     row("另一条机房改造采购公告", category="采购公告"),
                 ], "last": False},
                 "open 1": {},
-                "detail": {"url": FIRST, "projects": ["机房改造"]},
+                "detail projects": {"url": FIRST, "projects": ["机房改造"]},
                 "return": {"waiting": "列表标签页未恢复"},
             }
             yield replies.__getitem__
@@ -287,18 +287,22 @@ class JiangxiProcurementTests(unittest.TestCase):
                 "read 1": {"rows": [
                     row(INTENT),
                     row("机房升级", category="采购公告", url=SECOND),
+                    row("另一份采购公告", category="采购公告"),
                 ], "last": True},
                 "open 1": {},
-                "detail": {"url": FIRST, "projects": ["机房改造"]},
+                "detail projects": {"url": FIRST, "projects": ["机房改造"]},
                 "return": {},
             }
             yield replies.__getitem__
 
-        events = jiangxi_procurement.source(START, END, 1, open_search=open_search).read()
+        events = list(jiangxi_procurement.source(START, END, 1, open_search=open_search).read())
         self.assertEqual(
             [(event.link, event.project_names) for event in events if isinstance(event, Notice)],
             [(FIRST, ("机房改造",)), (SECOND, ())],
         )
+        self.assertEqual([str(event) for event in events if isinstance(event, SiteError)], [
+            "第 3 条公告（另一份采购公告） · 列表缺少详情链接。",
+        ])
 
 
 @unittest.skipUnless(sys.platform == "win32" and browser_executable().is_file(), "需要 Windows 和 Chrome for Testing")
@@ -309,13 +313,15 @@ class JiangxiProcurementBrowserTests(unittest.TestCase):
 <input class="el-range-input" placeholder="开始日期" value="2026-12-01 00:00:00">
 <input class="el-range-input" placeholder="结束日期" value="2026-12-09 23:59:59">
 <button class="megaloscope" onclick="setTimeout(() => cutoff.textContent = '2026-12-09', 850)">搜索</button>
-<div class="conditionwrap_list"><span>共为您找到</span> <span>2</span>
+<div class="conditionwrap_list"><span>共为您找到</span> <span>3</span>
     <span>条内容，查询日期到</span> <span id="cutoff">2026-12-08</span></div>
 <ul class="contentListUl">
     <li><div><a href="/maincms-web/articleJx?type=article&amp;id=deadbeef">机房升级</a>
         <span>2026-12-09 12:00:00</span></div><div>公告类型：采购公告</div></li>
     <li><div><a href="/maincms-web/articleJx?type=article&amp;id=abc123" target="_blank">{INTENT}</a>
         <span>2026-12-09 11:00:00</span></div></li>
+    <li onclick="location.href='/preview'"><div><span>{INTENT}（预览）</span>
+        <span>2026-12-09 10:00:00</span></div></li>
 </ul>
 <ul><li class="number active">1</li></ul><button class="btn-next" disabled>下一页</button>
 """
@@ -323,18 +329,21 @@ class JiangxiProcurementBrowserTests(unittest.TestCase):
 <h1 class="articleTitle">另一条公告</h1>
 <div class="articleMsg" role="group">
     <p>现将本单位的政府采购意向公开如下：</p>
-    <table class="noticeTable"><tr><th>序号</th><th>采购项目名称</th><th>采购需求概况</th></tr>
+    <table class="noticeTable" id="projects" hidden><tr><th>序号</th><th>采购项目名称</th><th>采购需求概况</th></tr>
         <tr><td>1</td><td>办公桌椅</td><td>办公家具配置</td></tr>
         <tr><td>2</td><td>机房改造</td><td>网络设备升级</td></tr></table>
 </div>
 <script>
 setTimeout(() => document.querySelector('.articleTitle').textContent = '{INTENT}', 2500);
+setTimeout(() => document.querySelector('#projects').hidden = false, 3900);
 </script>
 """
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
                 html = detail if self.path.startswith("/maincms-web/articleJx?") else search
+                if self.path == "/preview":
+                    html = detail.split("<script>")[0].replace("另一条公告", f"{INTENT}（预览）").replace(" hidden", "")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.end_headers()
@@ -359,27 +368,48 @@ setTimeout(() => document.querySelector('.articleTitle').textContent = '{INTENT}
                         stop.wait(0.15)
                     else:
                         self.fail(f"查询结果未刷新：{page}")
-                    first, second = page["rows"]
+                    first, second, preview = page["rows"]
                     self.assertEqual(first["category"], "采购公告")
                     self.assertEqual(first["url"], f"{origin}/maincms-web/articleJx?type=article&id=deadbeef")
                     self.assertEqual(second["title"], INTENT)
                     self.assertEqual(second["url"], f"{origin}/maincms-web/articleJx?type=article&id=abc123")
+                    self.assertEqual(preview["url"], "")
 
                     request("open 2")
                     deadline = monotonic() + 12
                     saw_unconfirmed_title = False
+                    saw_unloaded_projects = False
                     while monotonic() < deadline:
-                        article = request("detail")
+                        article = request("detail projects")
                         if "本条公告的标题" in article.get("waiting", ""):
                             saw_unconfirmed_title = True
+                        if "未读到采购项目名称" in article.get("waiting", ""):
+                            saw_unloaded_projects = True
                         if "url" in article:
                             break
                         stop.wait(0.15)
                     else:
                         self.fail(f"详情地址未确认：{article}")
                     self.assertTrue(saw_unconfirmed_title)
+                    self.assertTrue(saw_unloaded_projects)
                     self.assertEqual(article["url"], f"{origin}/maincms-web/articleJx?type=article&id=abc123")
                     self.assertEqual(article["projects"], ["办公桌椅", "机房改造"])
+
+                    def request_until_ready(command: str) -> ReaderReply:
+                        deadline = monotonic() + 12
+                        while monotonic() < deadline:
+                            reply = request(command)
+                            if "waiting" not in reply:
+                                return reply
+                            stop.wait(0.15)
+                        self.fail(f"{command} 超时：{reply}")
+
+                    request_until_ready("return")
+                    request_until_ready("open 3")
+                    preview_article = request_until_ready("detail projects")
+                    self.assertEqual(preview_article["url"], "")
+                    self.assertEqual(preview_article["projects"], ["办公桌椅", "机房改造"])
+                    self.assertEqual(request_until_ready("return"), {})
             finally:
                 server.shutdown()
                 thread.join()

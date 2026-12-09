@@ -72,7 +72,7 @@ def _notice(
     row: ReaderRow, start: date, end: date, matches_title: MatchesTitle | None,
 ) -> Notice | None:
     title = row["title"].strip()
-    if title and "采购意向" not in title and matches_title is not None and not matches_title(title):
+    if title and matches_title is not None and not matches_title(title):
         return None
     if row["error"]:
         raise SiteError(row["error"])
@@ -98,7 +98,7 @@ def _read_detail(
 ) -> Notice | None:
     _wait_for_action(request, f"open {position}", "等待打开公告详情", stop, report)
     if intent:
-        reply = _wait(request, "detail", lambda reply: "projects" in reply, "等待读取采购项目名称", stop, report)
+        reply = _wait(request, "detail projects", lambda reply: "projects" in reply, "等待读取采购项目名称", stop, report)
     else:
         reply = _wait(request, "detail", lambda reply: "url" in reply, "等待读取详情链接", stop, report)
     if reply is None:
@@ -141,16 +141,19 @@ def _read_notices(
                 if stop.is_set():
                     return
                 location = f"第 {position} 条公告（{row['title']}）"
+                intent = "采购意向" in row["title"]
                 try:
-                    notice = _notice(row, start, end, matches_title)
+                    notice = _notice(row, start, end, None if intent else matches_title)
                 except SiteError as error:
                     yield SiteError(f"{location} · {error}")
                     continue
                 if notice is None:
                     continue
-                intent = "采购意向" in notice.title
                 if not intent and notice.link:
                     yield notice
+                    continue
+                if not intent and matches_title is None:
+                    yield SiteError(f"{location} · 列表缺少详情链接。")
                     continue
                 try:
                     if not list_available:

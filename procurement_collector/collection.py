@@ -137,8 +137,8 @@ def run_collection(
     keywords = tuple(word.casefold() for word in configured_keywords)
     excluded_phrases = tuple(phrase.casefold() for phrase in trim_keywords(settings.excluded_phrases))
 
-    def matches_title(title: str) -> bool:
-        return _matches_title(title, keywords, excluded_phrases)
+    def matches_keywords(text: str) -> bool:
+        return _matches_keywords(text, keywords, excluded_phrases)
 
     rows: list[_SourcedNotice] = []
     reviews: list[tuple[_SourcedNotice, str]] = []
@@ -154,12 +154,12 @@ def run_collection(
         if source is None or stop.is_set():
             break
         progress = _SourceProgress(source)
-        for notice in progress.read(report, stop, matches_title):
+        for notice in progress.read(report, stop, matches_keywords):
             if not settings.start_date <= notice.published <= settings.end_date:
                 continue
             key = (source.name, notice.link)
             screening_texts = tuple(
-                text for text in (notice.project_names or (notice.title,)) if matches_title(text)
+                text for text in (notice.project_names or (notice.title,)) if matches_keywords(text)
             )
             if not screening_texts or (notice.link and key in seen):
                 continue
@@ -212,21 +212,21 @@ def _report_export_warnings(record: _SourcedNotice, report: Callable[[str], None
         report(f"{record.source} · {record.notice.title} · {warning} Excel 对应字段留空。")
 
 
-def _matches_title(title: str, keywords: tuple[str, ...], excluded_phrases: tuple[str, ...]) -> bool:
-    title = title.casefold()
-    excluded_spans = [span for phrase in excluded_phrases for span in _match_spans(title, phrase)]
+def _matches_keywords(text: str, keywords: tuple[str, ...], excluded_phrases: tuple[str, ...]) -> bool:
+    text = text.casefold()
+    excluded_spans = [span for phrase in excluded_phrases for span in _match_spans(text, phrase)]
     for keyword in keywords:
-        for start, end in _match_spans(title, keyword):
+        for start, end in _match_spans(text, keyword):
             if not any(left <= start and end <= right for left, right in excluded_spans):
                 return True
     return False
 
 
-def _match_spans(title: str, term: str) -> Iterator[tuple[int, int]]:
-    start = title.find(term)
+def _match_spans(text: str, term: str) -> Iterator[tuple[int, int]]:
+    start = text.find(term)
     while start != -1:
         yield start, start + len(term)
-        start = title.find(term, start + 1)
+        start = text.find(term, start + 1)
 
 
 def _save_workbook(
