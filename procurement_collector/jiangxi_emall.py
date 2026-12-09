@@ -22,9 +22,9 @@ ENTRY = (
 RESULTS_URL = f"{ORIGIN}/api/sparta/announcement/listNewest"
 PAGE_SIZE = 16
 CHINA_TIME = timezone(timedelta(hours=8))
-# The site sends the selected leaf districts when the city checkbox is checked.
+# The city checkbox selects both the city and its child districts.
 REGIONS = (
-    ("景德镇市", ("360202", "360203", "360222", "360281", "360291", "360292", "360293", "360299")),
+    ("景德镇市", ("360200", "360202", "360203", "360222", "360281", "360291", "360292", "360293", "360299")),
     ("江西省本级", ("369900",)),
 )
 
@@ -60,7 +60,7 @@ def _read_notices(start: date, max_pages: int, send: SendSearchRequest) -> Gener
         for page_number in range(1, max_pages + 1):
             yield PageProgress(region, page_number, max_pages)
             records, total = _load_page(district_codes, page_number, send)
-            reached_start = False
+            found_older_notice = False
             for record in records:
                 try:
                     notice = _parse_notice(record)
@@ -68,17 +68,17 @@ def _read_notices(start: date, max_pages: int, send: SendSearchRequest) -> Gener
                     yield error
                     continue
                 if notice.published < start:
-                    reached_start = True
+                    found_older_notice = True
                     break
                 yield notice
             yield PageProgress(region, page_number, max_pages, finished=True)
-            if reached_start or not records or page_number * PAGE_SIZE >= total:
+            if found_older_notice or not records or page_number * PAGE_SIZE >= total:
                 break
 
 
 def _load_page(district_codes: tuple[str, ...], page_number: int, send: SendSearchRequest) -> tuple[list[object], int]:
     query = {
-        "tradeModel": "BIDDING", "categoryType": None, "otherSearch": "",
+        "tradeModel": "BIDDING", "categoryType": None, "backCategoryName": "", "otherSearch": "",
         "pageNo": page_number, "pageSize": PAGE_SIZE,
         "stateList": [3, 4, 5, 6, 7, 10, 12, 50],
         "instanceCodes": ["JXWSCS", "JXDDCG", "JXXYGH", "JXFWGC"],

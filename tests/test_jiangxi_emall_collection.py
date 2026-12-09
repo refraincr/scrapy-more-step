@@ -15,7 +15,7 @@ from procurement_collector.collection import CollectionSettings, CollectionStatu
 SOURCE = "江西省政府采购电子卖场"
 ORIGIN = "https://www.jxemall.com"
 DETAILS = f"{ORIGIN}/luban/bidding/detail"
-JINGDEZHEN = ("360202", "360203", "360222", "360281", "360291", "360292", "360293", "360299")
+JINGDEZHEN = ("360200", "360202", "360203", "360222", "360281", "360291", "360292", "360293", "360299")
 PROVINCE = ("369900",)
 CHINA_TIME = timezone(timedelta(hours=8))
 
@@ -61,6 +61,7 @@ class JiangxiEmallCollectionTests(unittest.TestCase):
             self.assertEqual(query["tradeModel"], "BIDDING")
             self.assertEqual(query["instanceCodes"], ["JXWSCS", "JXDDCG", "JXXYGH", "JXFWGC"])
             self.assertEqual(query["stateList"], [3, 4, 5, 6, 7, 10, 12, 50])
+            self.assertEqual(query["backCategoryName"], "")
             self.assertEqual(query["sortField"], "ANNOUNCEMENT_PUBLISH_TIME")
             self.assertEqual(query["sortMethod"], "DESC")
             self.assertEqual(query["pageSize"], 16)
@@ -94,6 +95,38 @@ class JiangxiEmallCollectionTests(unittest.TestCase):
                 workbook.close()
 
         self.assertEqual(result.status, CollectionStatus.COMPLETE)
-        self.assertEqual(requests, [(region, page) for region in (JINGDEZHEN, PROVINCE) for page in (1, 2)])
-        for region in ("景德镇市", "江西省本级"):
-            self.assertIn(f"{SOURCE} · {region} · 第 2 页（最多 2 页）", messages)
+        self.assertEqual(requests, [(districts, page) for districts in (JINGDEZHEN, PROVINCE) for page in (1, 2)])
+        for region_name in ("景德镇市", "江西省本级"):
+            self.assertIn(f"{SOURCE} · {region_name} · 第 2 页（最多 2 页）", messages)
+
+    def test_stops_an_older_region_early_and_still_collects_the_next_region(self) -> None:
+        pages = {
+            (JINGDEZHEN, 1): [
+                listing("201", "监控设备采购", "昌江区", "2026-12-06T23:59:59", "2026-12-08T00:00:00"),
+            ],
+            (PROVINCE, 1): [
+                listing("202", "监控设备采购", "江西省本级", "2026-12-07T00:00:00", "2026-12-12T00:00:00"),
+            ],
+            (PROVINCE, 2): [],
+        }
+        requests: list[tuple[tuple[str, ...], int]] = []
+
+        def send(request: Request) -> str:
+            body = request.data
+            assert isinstance(body, bytes)
+            query = json.loads(body)
+            key = (tuple(query["districtCodeList"]), query["pageNo"])
+            requests.append(key)
+            return json.dumps({"success": True, "result": {"list": pages[key], "total": 64}})
+
+        day = date(2026, 12, 7)
+        with TemporaryDirectory() as directory:
+            result = run_collection(
+                CollectionSettings(day, day, 3, Path(directory), keywords=("监控",), model=None),
+                sources=(jiangxi_emall.source(day, day, 3, send=send),),
+                report=lambda _message: None,
+            )
+
+        self.assertEqual(result.status, CollectionStatus.COMPLETE)
+        self.assertEqual(result.row_count, 1)
+        self.assertEqual(requests, [(JINGDEZHEN, 1), (PROVINCE, 1), (PROVINCE, 2)])
