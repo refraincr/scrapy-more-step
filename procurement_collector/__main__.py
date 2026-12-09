@@ -51,8 +51,6 @@ class CollectorWindow(ttk.Frame):
         self.events: Queue[str | CollectionResult | Exception] = Queue()
         self.result: Path | None = None
         self.stop: Event | None = None
-        self.closing = False
-        self.wait_for_browser_on_close = False
         local_app_data = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
         self.keywords_path = local_app_data / "procurement-notice-collector" / "keywords.txt"
         today = date.today()
@@ -270,7 +268,6 @@ class CollectorWindow(ttk.Frame):
         self.result = None
         stop = Event()
         self.stop = stop
-        self.wait_for_browser_on_close = jingdezhen_sunshine.SOURCE in selected_sources
         self.start_button.configure(state="disabled")
         self.stop_button.configure(state="normal")
         self.open_button.configure(state="disabled")
@@ -298,14 +295,6 @@ class CollectorWindow(ttk.Frame):
         except Exception as error:
             self.events.put(error)
 
-    def close(self) -> None:
-        if self.stop is None or not self.wait_for_browser_on_close:
-            self.winfo_toplevel().destroy()
-            return
-        self.closing = True
-        if not self.stop.is_set():
-            self._interrupt()
-
     def _poll(self) -> None:
         try:
             while True:
@@ -323,8 +312,6 @@ class CollectorWindow(ttk.Frame):
                 else:
                     self.status.set("失败")
                     self._log(f"采集失败：{event}")
-                if self.closing:
-                    self.close()
                 return
         except Empty:
             self.after(100, self._poll)
@@ -348,8 +335,7 @@ def main() -> None:
     root = tk.Tk()
     root.title("数智与设备采购公告采集")
     root.minsize(675, 420)
-    window = CollectorWindow(root)
-    root.protocol("WM_DELETE_WINDOW", window.close)
+    CollectorWindow(root)
     root.mainloop()
 
 

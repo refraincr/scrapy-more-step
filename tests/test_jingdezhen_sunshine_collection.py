@@ -1,97 +1,54 @@
 import os
 import unittest
-from collections.abc import Generator, Iterator
-from contextlib import contextmanager
-from datetime import date, timedelta
+from collections.abc import Generator
+from contextlib import nullcontext
+from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from openpyxl import load_workbook
+from playwright.sync_api import Route, sync_playwright
 
 from procurement_collector import jingdezhen_sunshine
 from procurement_collector.__main__ import SOURCE_BUILDERS
 from procurement_collector.collection import CollectionSettings, CollectionStatus, run_collection
 from procurement_collector.sources import CollectionSource, Notice, SourceEvent
-from procurement_collector.windows_uia import Element, ReadDocument
 
 
 SEARCH = "https://www.jdzygcg.com/notice/search?page="
 SOURCE = "景德镇阳光采购平台"
-TODAY = date.today()
 
 
-def card(identifier: int, day: date, category: str, title: str, *, has_link: bool = True) -> Element:
-    return Element(class_name="project-card card-model", children=(
-        Element(children=(
-            Element(class_name="project-tag", children=(Element(name="公开招标"),)),
-            Element(class_name="project-tag", children=(Element(name=category),)),
-        )),
-        Element(name=title, class_name="default-a content-type",
-                value=f"/notice/{identifier}" if has_link else ""),
-        Element(class_name="desc-wrapper", children=(
-            Element(class_name="desc-item", children=(Element(name="发布日期: "), Element(name=day.isoformat()))),
-        )),
-    ))
-
-
-class Browser:
-    def __init__(self, *, total: int, pages: list[tuple[Element, ...]], descending: bool = False) -> None:
-        self.total = total
-        self.pages = pages
-        self.descending = descending
-        self.start_url = ""
-        self.page = 0
-        self.closed = False
-        self.stalled = False
-        self.updates_in_place = False
-
-    @contextmanager
-    def open(self, url: str) -> Iterator[ReadDocument]:
-        self.start_url = url
-        try:
-            yield self.read
-        finally:
-            self.closed = True
-
-    def next(self) -> None:
-        if not self.stalled:
-            self.page += 1
-
-    def read(self) -> Element:
-        url = self.start_url.replace("page=1", f"page={self.page + 1}")
-        next_url = url.replace(f"page={self.page + 1}", f"page={self.page + 2}")
-        last = self.page + 1 == len(self.pages)
-        if self.updates_in_place:
-            url, next_url = self.start_url, ""
-        return Element(name="公告搜索", value=url, children=(
-            Element(name=f"{self.total} 个相关结果"),
-            Element(name="发布日期倒序" if self.descending else "", class_name="active"),
-            *self.pages[self.page],
-            Element(class_name="pager-box", children=(
-                Element(name=str(self.page + 1), class_name="number active"),
-                Element(name="下一页", class_name="btn btn-next disabled" if last else "btn btn-next",
-                        value="" if last else next_url, invoke=None if last else self.next),
-            )),
-        ))
+def card(identifier: int, day: int, category: str, title: str) -> str:
+    return f"""
+    <div>
+      <div><span>公开招标</span><span>{category}</span><a href="/notice/{identifier}">{title}</a></div>
+      <div><span>地区: 江西省-景德镇市</span><span>发布日期: <span>2026-12-{day:02}</span></span></div>
+    </div>
+    """
 
 
 class JingdezhenSunshineCollectionTests(unittest.TestCase):
     def test_exports_date_boundaries_and_notice_types_within_page_limit(self) -> None:
-        end, start = TODAY - timedelta(days=1), TODAY - timedelta(days=2)
-        browser = Browser(total=12, pages=[
-            (card(100, TODAY, "采购", "监控设备采购"), card(101, end, "采购", "视频监控设备采购")),
-            (card(102, start, "变更", "监控设备更正公告"), card(103, start, "结果", "办公椅结果公示")),
-            (card(104, start, "采购", "监控设备采购"),),
-        ])
-        messages: list[str] = []
+        pages = {
+            f"{SEARCH}1": "12 个相关结果" + card(100, 9, "采购", "监控设备采购") + card(101, 8, "采购", "<strong>视频</strong>监控设备采购"),
+            f"{SEARCH}2": "12 个相关结果" + card(102, 7, "变更", "监控设备更正公告") + card(103, 7, "结果", "办公椅结果公示"),
+        }
+        requests: list[str] = []
+
+        def load(url: str) -> str:
+            requests.append(url)
+            return pages[url]
+
+        start, end = date(2026, 12, 7), date(2026, 12, 8)
         self.assertEqual(SOURCE_BUILDERS[SOURCE](start, end, 2).name, SOURCE)
         with TemporaryDirectory() as directory:
             result = run_collection(
                 CollectionSettings(start, end, 2, Path(directory), keywords=("监控",), model=None),
-                sources=(jingdezhen_sunshine.source(start, end, 2, open_search=browser.open, report=messages.append),),
-                report=messages.append,
+                sources=(jingdezhen_sunshine.source(start, end, 2, open_search=lambda: nullcontext(load)),),
+                report=lambda _message: None,
             )
             workbook = load_workbook(result.workbook)
             try:
@@ -106,144 +63,143 @@ class JingdezhenSunshineCollectionTests(unittest.TestCase):
             finally:
                 workbook.close()
         self.assertEqual(result.status, CollectionStatus.COMPLETE)
-        self.assertEqual(browser.start_url, f"{SEARCH}1&releaseTime=30")
-        self.assertEqual(browser.page, 1)
-        self.assertTrue(browser.closed)
-        self.assertTrue(any("达到页数上限" in message for message in messages), messages)
+        self.assertEqual(requests, [f"{SEARCH}1", f"{SEARCH}2"])
 
-    def test_skips_bad_notice_and_reconciles_unique_notices_before_filters(self) -> None:
-        shared = card(100, TODAY, "采购", "监控设备采购")
-        browser = Browser(total=4, pages=[
-            (shared, card(101, TODAY, "变更", "缺链接的更正", has_link=False)),
-            (shared, card(102, TODAY, "候选", "监控系统候选人"), card(103, TODAY, "结果", "办公椅结果公示")),
-        ])
-        messages: list[str] = []
+    def test_early_stop_respects_notice_order(self) -> None:
+        day = date(2026, 12, 7)
+        sorted_page = card(100, 7, "采购", "监控设备采购") + card(101, 6, "变更", "监控设备更正公告")
+        unsorted_page = card(101, 6, "变更", "监控设备更正公告") + card(100, 7, "采购", "监控设备采购")
+        for first_page, expected_pages, expected_count in ((sorted_page, 1, 1), (unsorted_page, 2, 2)):
+            with self.subTest(expected_pages=expected_pages), TemporaryDirectory() as directory:
+                pages = {
+                    f"{SEARCH}1": first_page,
+                    f"{SEARCH}2": card(102, 7, "结果", "监控设备结果公示"),
+                }
+                requests: list[str] = []
+
+                def load(url: str) -> str:
+                    requests.append(url)
+                    return pages[url]
+
+                result = run_collection(
+                    CollectionSettings(day, day, 2, Path(directory), keywords=("监控",), model=None),
+                    sources=(jingdezhen_sunshine.source(day, day, 2, open_search=lambda: nullcontext(load)),),
+                    report=lambda _message: None,
+                )
+                self.assertEqual(result.status, CollectionStatus.COMPLETE)
+                self.assertEqual(result.row_count, expected_count)
+                self.assertEqual(requests, [f"{SEARCH}{number}" for number in range(1, expected_pages + 1)])
+
+    def test_overlapping_pages_keep_reading_and_export_the_displayed_notice_type(self) -> None:
+        day = date(2026, 12, 7)
+        shared = card(101, 7, "采购", "监控设备采购")
+        pages = {
+            f"{SEARCH}1": "4 个相关结果" + card(100, 7, "采购", "视频监控采购") + shared,
+            f"{SEARCH}2": "4 个相关结果" + shared + card(102, 7, "变更", "监控系统更正公告"),
+            f"{SEARCH}3": "4 个相关结果" + card(103, 7, "采购意向", "监控平台采购意向"),
+        }
         with TemporaryDirectory() as directory:
             result = run_collection(
-                CollectionSettings(TODAY, TODAY, 2, Path(directory), keywords=("监控",), model=None),
-                sources=(jingdezhen_sunshine.source(TODAY, TODAY, 2, open_search=browser.open),),
-                report=messages.append,
+                CollectionSettings(day, day, 3, Path(directory), keywords=("监控",), model=None),
+                sources=(jingdezhen_sunshine.source(day, day, 3, open_search=lambda: nullcontext(pages.__getitem__)),),
+                report=lambda _message: None,
             )
             workbook = load_workbook(result.workbook)
             try:
-                self.assertEqual(workbook["采集结果"]["D3"].value, "候选")
+                self.assertEqual(workbook["采集结果"]["D5"].value, "采购意向")
             finally:
                 workbook.close()
-        self.assertEqual(result.status, CollectionStatus.PARTIAL)
-        self.assertEqual(result.row_count, 2)
-        self.assertTrue(any("第 2 条公告缺少有效详情链接（缺链接的更正）" in m for m in messages), messages)
-        self.assertTrue(any("去重后有 3 条有效公告，页面显示共 4 条" in m for m in messages), messages)
+        self.assertEqual(result.status, CollectionStatus.COMPLETE)
+        self.assertEqual(result.row_count, 4)
 
-    def test_early_stop_requires_explicit_order_and_a_whole_page_in_order(self) -> None:
-        day = TODAY - timedelta(days=35)
-        in_range = card(100, day, "采购", "监控设备采购")
-        older = card(101, day - timedelta(days=1), "变更", "监控设备更正公告")
-        for descending, first, expected_page in (
-            (True, (in_range, older), 0),
-            (True, (older, in_range), 1),
-            (False, (in_range, older), 1),
-        ):
-            with self.subTest(descending=descending, first=first):
-                browser = Browser(total=3, pages=[first, (card(102, day, "采购", "监控主机采购"),)],
-                                  descending=descending)
-                messages: list[str] = []
-                events = list(jingdezhen_sunshine.source(
-                    day, day, 2, open_search=browser.open, report=messages.append,
-                ).read())
-                self.assertEqual(browser.page, expected_page)
-                self.assertEqual(browser.start_url, f"{SEARCH}1")
-                self.assertEqual(any("越过开始日期" in m for m in messages), expected_page == 0)
-                self.assertEqual(sum(isinstance(event, Notice) for event in events), 2 + expected_page)
+    def test_unreadable_page_preserves_results_and_continues_to_next_source(self) -> None:
+        day = date(2026, 12, 7)
+        messages: list[str] = []
 
-    def test_stalled_or_repeated_page_preserves_results_and_continues_to_next_source(self) -> None:
-        first = (card(100, TODAY, "采购", "监控设备采购"),)
+        def load(url: str) -> str:
+            if url == f"{SEARCH}1":
+                return card(100, 7, "采购", "监控设备采购")
+            return "<html><title>405</title><body>访问被阻断</body></html>"
 
         def next_source() -> Generator[SourceEvent, None, None]:
-            yield Notice("监控中心采购", TODAY, "采购公告", "https://example.com/notice/101")
-
-        for stalled, reason in ((True, "等待目标页码 2 确认超时"), (False, "重复返回同一批公告")):
-            with self.subTest(stalled=stalled), TemporaryDirectory() as directory:
-                browser = Browser(total=2, pages=[first, first])
-                browser.stalled = stalled
-                messages: list[str] = []
-                with patch.object(jingdezhen_sunshine, "WAIT_SECONDS", 0):
-                    result = run_collection(
-                        CollectionSettings(TODAY, TODAY, 2, Path(directory), keywords=("监控",), model=None),
-                        sources=(
-                            jingdezhen_sunshine.source(TODAY, TODAY, 2, open_search=browser.open),
-                            CollectionSource("另一来源", next_source),
-                        ),
-                        report=messages.append,
-                    )
-                self.assertEqual(result.status, CollectionStatus.PARTIAL)
-                self.assertEqual(result.row_count, 2)
-                self.assertTrue(browser.closed)
-                self.assertTrue(any("第 2 页 · 已完成 1 页 · " in m and reason in m for m in messages), messages)
-
-    def test_invokes_next_button_when_pagination_keeps_the_same_url(self) -> None:
-        browser = Browser(total=2, pages=[
-            (card(100, TODAY, "采购", "监控设备采购"),),
-            (card(101, TODAY, "变更", "监控设备更正"),),
-        ])
-        browser.updates_in_place = True
-        messages: list[str] = []
-        events = list(jingdezhen_sunshine.source(
-            TODAY, TODAY, 2, open_search=browser.open, report=messages.append,
-        ).read())
-        self.assertEqual([notice.title for notice in events if isinstance(notice, Notice)],
-                         ["监控设备采购", "监控设备更正"])
-        self.assertTrue(any("已到末页 · 核对 2 条公告" in m for m in messages), messages)
-
-    def test_different_malformed_pages_and_uia_errors_do_not_hide_later_notices(self) -> None:
-        def missing_title(day: date) -> Element:
-            return Element(class_name="project-card", children=(Element(name=day.isoformat()),))
-
-        failed = Element(class_name="project-card", read_error="Windows UI Automation 读取失败（卡片已失效）")
-        browser = Browser(total=4, pages=[
-            (missing_title(TODAY),),
-            (missing_title(TODAY - timedelta(days=1)), failed),
-            (card(103, TODAY, "采购", "监控设备采购"),),
-        ])
-        messages: list[str] = []
-        with TemporaryDirectory() as directory, patch.object(jingdezhen_sunshine, "WAIT_SECONDS", 0):
-            result = run_collection(
-                CollectionSettings(TODAY, TODAY, 3, Path(directory), keywords=("监控",), model=None),
-                sources=(jingdezhen_sunshine.source(TODAY, TODAY, 3, open_search=browser.open),),
-                report=messages.append,
-            )
-        self.assertEqual(result.status, CollectionStatus.PARTIAL)
-        self.assertEqual(result.row_count, 1)
-        self.assertEqual(sum("缺少标题" in m for m in messages), 2)
-        self.assertTrue(any("第 2 条公告 · Windows UI Automation 读取失败" in m for m in messages), messages)
-
-    def test_operator_can_retry_from_unfiltered_first_page_with_a_logged_reason(self) -> None:
-        browser = Browser(total=0, pages=[()])
-        messages: list[str] = []
-        with patch.dict(os.environ, PROCUREMENT_SUNSHINE_UNFILTERED="现场比对发现日期范围内的遗漏"):
-            list(jingdezhen_sunshine.source(
-                TODAY - timedelta(days=29), TODAY, 1, open_search=browser.open, report=messages.append,
-            ).read())
-        self.assertEqual(browser.start_url, f"{SEARCH}1")
-        self.assertTrue(any("从未限定发布时间的第 1 页采集 · 现场比对发现日期范围内的遗漏" in m
-                            for m in messages), messages)
-
-    def test_interrupt_closes_window_and_exports_accumulated_notices(self) -> None:
-        stop = Event()
-        first = (card(100, TODAY, "采购", "监控设备采购"),)
-        browser = Browser(total=2, pages=[first, first])
-        browser.stalled = True
-
-        def report(message: str) -> None:
-            if "第 2 页" in message:
-                stop.set()
+            yield Notice("监控中心采购", day, "采购公告", "https://example.com/notice/101")
 
         with TemporaryDirectory() as directory:
             result = run_collection(
-                CollectionSettings(TODAY, TODAY, 2, Path(directory), keywords=("监控",), model=None),
-                sources=(jingdezhen_sunshine.source(TODAY, TODAY, 2, open_search=browser.open, stop=stop),),
-                report=report,
-                stop=stop,
+                CollectionSettings(day, day, 2, Path(directory), keywords=("监控",), model=None),
+                sources=(
+                    jingdezhen_sunshine.source(day, day, 2, open_search=lambda: nullcontext(load)),
+                    CollectionSource("另一来源", next_source),
+                ),
+                report=messages.append,
             )
-        self.assertEqual(result.status, CollectionStatus.INTERRUPTED)
-        self.assertEqual(result.row_count, 1)
-        self.assertTrue(browser.closed)
+        self.assertEqual(result.status, CollectionStatus.PARTIAL)
+        self.assertEqual(result.row_count, 2)
+        self.assertIn(
+            f"{SOURCE} · 未完成 · 公告搜索 · 第 2 页 · 已完成 1 页 · 未能识别公告搜索结果中的详情链接。",
+            messages,
+        )
+
+
+EDGE = (
+    Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+    / "Microsoft/Edge/Application/msedge.exe"
+)
+
+
+@unittest.skipUnless(os.name == "nt" and EDGE.is_file(), "此测试需要 Windows 上已安装的 Microsoft Edge")
+class VisibleBrowserTests(unittest.TestCase):
+    def test_operator_can_continue_and_either_finish_on_an_empty_page_or_cancel(self) -> None:
+        blocked_page = """
+        <button onclick="document.body.replaceChildren(document.querySelector('template').content)">继续</button>
+        <template>
+        """ + card(100, 7, "采购", "监控设备采购") + "</template>"
+        day = date(2026, 12, 7)
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel), TemporaryDirectory() as directory, sync_playwright() as playwright:
+                browser = playwright.chromium.launch(channel="msedge", headless=False)
+                try:
+                    page = browser.new_page()
+
+                    def serve(route: Route) -> None:
+                        if route.request.url == f"{SEARCH}1" or (cancel and route.request.url == f"{SEARCH}2"):
+                            route.fulfill(body=blocked_page, content_type="text/html; charset=UTF-8")
+                        elif route.request.url == f"{SEARCH}2":
+                            route.fulfill(body="0 个相关结果", content_type="text/html; charset=UTF-8")
+                        else:
+                            route.abort()
+
+                    page.route("**/*", serve)
+                    stop = Event()
+                    messages: list[str] = []
+
+                    def report(message: str) -> None:
+                        messages.append(message)
+                        if "等待公告列表" in message:
+                            if page.url == f"{SEARCH}1":
+                                page.get_by_role("button", name="继续").click(timeout=1000)
+                            else:
+                                stop.set()
+
+                    browser_factory = Mock()
+                    launch = browser_factory.chromium.launch
+                    launch.return_value = Mock(wraps=browser)
+                    launch.return_value.new_page.return_value = page
+                    with patch.object(jingdezhen_sunshine, "sync_playwright", return_value=nullcontext(browser_factory)):
+                        result = run_collection(
+                            CollectionSettings(day, day, 2, Path(directory), keywords=("监控",), model=None),
+                            sources=(jingdezhen_sunshine.source(day, day, 2, stop=stop, report=report),),
+                            stop=stop,
+                            report=report,
+                        )
+                    launch.assert_called_once_with(channel="msedge", headless=False)
+                    expected = CollectionStatus.INTERRUPTED if cancel else CollectionStatus.COMPLETE
+                    self.assertEqual(result.status, expected, messages)
+                    self.assertEqual(result.row_count, 1)
+                    workbook = load_workbook(result.workbook)
+                    try:
+                        self.assertEqual(workbook["采集结果"]["A2"].value, "监控设备采购")
+                    finally:
+                        workbook.close()
+                finally:
+                    browser.close()
