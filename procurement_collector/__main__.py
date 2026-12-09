@@ -11,7 +11,7 @@ from queue import Empty, Queue
 from threading import Event, Thread
 from tkinter import filedialog, messagebox, ttk
 
-from . import heimao, xindian
+from . import heimao, intermediary, xindian
 from .collection import CollectionResult, CollectionSettings, run_collection
 from .credentials import forget_model_credential, load_saved_model, save_model_credential
 from .keywords import load_keywords, save_keywords
@@ -19,13 +19,14 @@ from .model import ModelSettings
 from .sources import CollectionSource
 
 
-def _heimao_source(_start: date, max_pages: int) -> CollectionSource:
+def _heimao_source(_start: date, _end: date, max_pages: int) -> CollectionSource:
     return CollectionSource(heimao.SOURCE, lambda: heimao.read_notices(heimao.fetch_html, max_pages))
 
 
-SOURCE_BUILDERS: dict[str, Callable[[date, int], CollectionSource]] = {
+SOURCE_BUILDERS: dict[str, Callable[[date, date, int], CollectionSource]] = {
     heimao.SOURCE: _heimao_source,
-    xindian.SOURCE: xindian.source,
+    xindian.SOURCE: lambda start, _end, max_pages: xindian.source(start, max_pages),
+    intermediary.SOURCE: intermediary.source,
 }
 
 
@@ -264,7 +265,7 @@ class CollectorWindow(ttk.Frame):
         self.log.configure(state="disabled")
         if settings.model is not None and not settings.model.api_key:
             self._log("尚未设置模型密钥，初筛命中将进入「待复核」。")
-        sources = [SOURCE_BUILDERS[name](start, limit) for name, limit in page_limits.items()]
+        sources = [SOURCE_BUILDERS[name](start, end, limit) for name, limit in page_limits.items()]
         Thread(target=self._collect, args=(settings, sources, stop), daemon=True).start()
         self.after(100, self._poll)
 
