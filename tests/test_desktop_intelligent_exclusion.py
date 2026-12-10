@@ -10,6 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Lock
 from time import monotonic, sleep
+from tkinter import ttk
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -54,6 +55,131 @@ def fixed_intent(_url: str, *, stop: Event) -> Iterator[ReaderRequest]:
 
 @skipUnless(sys.platform == "win32", "Windows Tk desktop")
 class DesktopIntelligentExclusionTest(TestCase):
+    def test_reopen_batches_and_switch_between_saved_exclusion_rounds(self) -> None:
+        title = TITLES[0]
+        exclude = True
+        reason = "标题明确仅采购普通办公家具。"
+
+        def read_notices(_fetch: heimao.FetchHtml, _max_pages: int) -> Iterator[SourceEvent]:
+            yield Notice(title, DAY, "采购公告", "https://example.com/notice")
+
+        def send(_request: Request, _timeout: float) -> bytes:
+            decision = {"decision": "排除", "reason": reason} if exclude else {"decision": "保留"}
+            return json.dumps({"choices": [{"message": {"content": json.dumps(decision)}}]}).encode()
+
+        with (
+            TemporaryDirectory() as temporary,
+            patch("procurement_collector.__main__.load_saved_model",
+                  return_value=ModelSettings("https://model.example/v1", "test-model", "fixture")),
+            patch("procurement_collector.heimao.read_notices", read_notices),
+            patch("procurement_collector.__main__.send_request", send),
+            patch("procurement_collector.__main__.os.startfile") as open_file,
+            patch("procurement_collector.__main__.messagebox.showerror", side_effect=AssertionError),
+        ):
+            directory = Path(temporary)
+
+            def opened(button: ttk.Button) -> Path:
+                open_file.reset_mock()
+                button.invoke()
+                open_file.assert_called_once()
+                (path,) = open_file.call_args.args
+                assert isinstance(path, Path)
+                return path
+
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                window = CollectorWindow(root)
+                window.output_directory.set(temporary)
+                window.keywords_path = directory / "keywords.json"
+                window.keywords_path.write_text(json.dumps({
+                    "included": ["办公桌椅", "网络"], "excluded_phrases": [],
+                }), encoding="utf-8")
+                window.start_date.set(DAY.isoformat())
+                window.end_date.set(DAY.isoformat())
+                window.start_button.invoke()
+                self.wait_for_idle(root, window)
+                first = opened(window.open_button)
+                first_bytes = first.read_bytes()
+                window.exclude_button.invoke()
+                self.wait_for_idle(root, window)
+                old_excluded = opened(window.open_excluded_button)
+                old_refined = opened(window.open_refined_button)
+                old_round = window.round_selector.get()
+                title = "其他单位网络采购"
+                window.start_button.invoke()
+                self.wait_for_idle(root, window)
+                second = opened(window.open_button)
+                self.assertNotEqual(second, first)
+                self.assertTrue(window.open_excluded_button.instate(["disabled"]))
+            finally:
+                root.destroy()
+
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                window = CollectorWindow(root)
+                window.output_directory.set(temporary)
+                self.assertEqual(len(window.batch_selector["values"]), 2)
+                batch_id = first.stem.removeprefix("采购公告-").removesuffix("-初筛")
+                window.batch_selector.set(batch_id)
+                window.batch_selector.event_generate("<<ComboboxSelected>>")
+                self.assertEqual(opened(window.open_button), first)
+                self.assertEqual(opened(window.open_excluded_button), old_excluded)
+                self.assertEqual(opened(window.open_refined_button), old_refined)
+                exclude = False
+                window.exclude_button.invoke()
+                self.wait_for_idle(root, window)
+                new_excluded = opened(window.open_excluded_button)
+                new_refined = opened(window.open_refined_button)
+                new_round = window.round_selector.get()
+                self.assertNotEqual(new_round, old_round)
+                for round_id, excluded, refined in (
+                    (old_round, old_excluded, old_refined), (new_round, new_excluded, new_refined),
+                ):
+                    self.assertRegex(round_id, r"^\d{8}-\d{6}-[a-f0-9]{8}$")
+                    self.assertEqual(excluded.name, f"采购公告-{batch_id}-{round_id}-排除.xlsx")
+                    self.assertEqual(refined.name, f"采购公告-{batch_id}-{round_id}-精筛.xlsx")
+
+            finally:
+                root.destroy()
+
+            # Partial rounds and legacy single-workbook exports may be present in the output folder.
+            (directory / f"采购公告-{batch_id}-20991231-235959-12345678-精筛.xlsx").write_bytes(new_refined.read_bytes())
+            (directory / "采购公告-20261201-100000-12345678.xlsx").write_bytes(first_bytes)
+
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                window = CollectorWindow(root)
+                window.output_directory.set(temporary)
+                self.assertEqual(len(window.batch_selector["values"]), 2)
+                window.batch_selector.set(second.stem.removeprefix("采购公告-").removesuffix("-初筛"))
+                window.batch_selector.event_generate("<<ComboboxSelected>>")
+                self.assertEqual(opened(window.open_button), second)
+                self.assertEqual(self.read_rows(second, "初筛结果", HEADERS)[0][0], title)
+                self.assertTrue(window.open_refined_button.instate(["disabled"]))
+                window.batch_selector.set(batch_id)
+                window.batch_selector.event_generate("<<ComboboxSelected>>")
+                self.assertEqual(window.round_selector.get(), new_round)
+                self.assertEqual(tuple(window.round_selector["values"]), (new_round, old_round))
+                self.assertEqual(opened(window.open_excluded_button), new_excluded)
+                self.assertEqual(opened(window.open_refined_button), new_refined)
+                window.round_selector.set(old_round)
+                window.round_selector.event_generate("<<ComboboxSelected>>")
+                self.assertEqual(opened(window.open_button), first)
+                self.assertEqual(opened(window.open_excluded_button), old_excluded)
+                self.assertEqual(opened(window.open_refined_button), old_refined)
+                self.assertEqual(first.read_bytes(), first_bytes)
+                (initial_row,) = self.read_rows(first, "初筛结果", HEADERS)
+                self.assertEqual(self.read_rows(old_excluded, "排除结果", (*HEADERS, "排除理由")),
+                                 [(*initial_row[:5], "已排除", reason)])
+                self.assertEqual(self.read_rows(old_refined, "精筛结果", HEADERS), [])
+                self.assertEqual(self.read_rows(new_excluded, "排除结果", (*HEADERS, "排除理由")), [])
+                self.assertEqual(self.read_rows(new_refined, "精筛结果", HEADERS), [(*initial_row[:5], "保留")])
+            finally:
+                root.destroy()
+
     def test_manual_exclusion_opens_a_complete_partition_of_the_saved_batch(self) -> None:
         received: list[str] = []
         lock = Lock()
@@ -119,6 +245,7 @@ class DesktopIntelligentExclusionTest(TestCase):
             root.withdraw()
             try:
                 window = CollectorWindow(root)
+                window.output_directory.set(directory)
                 self.assertTrue(window.exclude_button.instate(["disabled"]))
                 initial = self.collect_initial(root, window, Path(directory))
                 self.assertEqual(received, [])

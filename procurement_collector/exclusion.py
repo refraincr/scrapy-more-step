@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from re import compile, escape
 from tempfile import TemporaryDirectory
 from threading import Event
 from urllib.request import Request
@@ -22,6 +23,39 @@ class ExclusionResult:
     excluded_workbook: Path
     refined_workbook: Path
     interrupted: bool = False
+
+
+_RUN_ID = r"\d{8}-\d{6}-[a-f0-9]{8}"
+_INITIAL_FILENAME = compile(rf"采购公告-({_RUN_ID})-初筛\.xlsx")
+
+
+def saved_initial_batches(directory: Path) -> dict[str, Path]:
+    """List desktop batches in the output folder, newest first."""
+    batches = {}
+    for workbook in directory.glob("采购公告-*-初筛.xlsx"):
+        match = _INITIAL_FILENAME.fullmatch(workbook.name)
+        if match and workbook.is_file():
+            batches[match[1]] = workbook
+    return dict(sorted(batches.items(), key=lambda item: _run_sort_key(item[0], item[1]), reverse=True))
+
+
+def saved_exclusion_rounds(initial_workbook: Path) -> dict[str, ExclusionResult]:
+    """List complete exclusion/refinement pairs for this batch, newest first."""
+    batch = initial_workbook.stem.removesuffix("-初筛")
+    filename = compile(rf"{escape(batch)}-({_RUN_ID})-精筛\.xlsx")
+    rounds = {}
+    for refined in initial_workbook.parent.glob("采购公告-*-精筛.xlsx"):
+        match = filename.fullmatch(refined.name)
+        if match and refined.is_file():
+            excluded = refined.with_name(f"{batch}-{match[1]}-排除.xlsx")
+            if excluded.is_file():
+                rounds[match[1]] = ExclusionResult(excluded, refined)
+    return dict(sorted(rounds.items(), key=lambda item: _run_sort_key(item[0], item[1].refined_workbook), reverse=True))
+
+
+def _run_sort_key(run_id: str, workbook: Path) -> tuple[str, int, str]:
+    # File timestamps break ties between IDs generated in the same second.
+    return run_id[:15], workbook.stat().st_mtime_ns, run_id
 
 
 def run_intelligent_exclusion(

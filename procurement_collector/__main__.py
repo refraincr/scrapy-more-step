@@ -16,7 +16,7 @@ from . import ccgp, heimao, intermediary, jiangxi_bidding, jiangxi_emall, xindia
 from . import jiangxi_procurement, jingdezhen_sunshine
 from .collection import CollectionResult, CollectionSettings, run_collection
 from .credentials import forget_model_credential, load_saved_model, save_model_credential
-from .exclusion import ExclusionResult, run_intelligent_exclusion
+from .exclusion import ExclusionResult, run_intelligent_exclusion, saved_exclusion_rounds, saved_initial_batches
 from .keywords import KeywordSettings, load_keyword_settings, save_keyword_settings, trim_keywords
 from .model import ModelSettings, send_request
 from .sources import CollectionSource
@@ -91,10 +91,12 @@ class CollectorWindow(ttk.Frame):
         ttk.Entry(settings, textvariable=self.end_date, width=13).grid(row=0, column=3, padx=8)
         ttk.Label(settings, text="YYYY-MM-DD").grid(row=0, column=4, sticky="w")
         ttk.Label(settings, text="输出文件夹").grid(row=1, column=0, sticky="w", pady=(10, 0))
-        ttk.Entry(settings, textvariable=self.output_directory).grid(
+        self.output_entry = ttk.Entry(settings, textvariable=self.output_directory)
+        self.output_entry.grid(
             row=1, column=1, columnspan=4, sticky="ew", padx=8, pady=(10, 0)
         )
-        ttk.Button(settings, text="选择文件夹…", command=self._choose_directory).grid(
+        self.output_button = ttk.Button(settings, text="选择文件夹…", command=self._choose_directory)
+        self.output_button.grid(
             row=1, column=5, pady=(10, 0)
         )
 
@@ -128,24 +130,78 @@ class CollectorWindow(ttk.Frame):
             if saved_model is not None:
                 self.model_settings = saved_model
                 self.remember_model_key = True
+        self.output_directory.trace_add("write", lambda *_: self._refresh_batches())
+        self._refresh_batches()
 
     def _build_result_actions(self, parent: ttk.Frame) -> None:
-        self.open_button = ttk.Button(parent, text="打开初筛", command=self._open_result, state="disabled")
+        selectors = ttk.Frame(parent, style=parent.cget("style"))
+        selectors.pack(fill="x", pady=(0, 6))
+        self.batch_selector = ttk.Combobox(selectors, width=24)
+        self.round_selector = ttk.Combobox(selectors, width=24)
+        for column, (label, selector) in enumerate((
+            ("采集批次", self.batch_selector), ("排除轮次", self.round_selector),
+        )):
+            ttk.Label(selectors, text=label).grid(row=0, column=column, sticky="w")
+            selector.grid(row=1, column=column, sticky="w", padx=(0, 8), pady=(2, 0))
+        self.batch_selector.bind("<<ComboboxSelected>>", self._select_batch)
+        self.round_selector.bind("<<ComboboxSelected>>", self._select_round)
+
+        buttons = ttk.Frame(parent, style=parent.cget("style"))
+        buttons.pack(fill="x")
+        self.open_button = ttk.Button(buttons, text="打开初筛", command=self._open_result, state="disabled")
         self.open_button.pack(side="left")
-        self.exclude_button = ttk.Button(parent, text="智能排除", command=self._start_exclusion, state="disabled")
+        self.exclude_button = ttk.Button(buttons, text="智能排除", command=self._start_exclusion, state="disabled")
         self.exclude_button.pack(side="left", padx=(8, 0))
         self.open_excluded_button = ttk.Button(
-            parent, text="打开排除", command=self._open_excluded, state="disabled",
+            buttons, text="打开排除", command=self._open_excluded, state="disabled",
         )
         self.open_excluded_button.pack(side="left", padx=(8, 0))
         self.open_refined_button = ttk.Button(
-            parent, text="打开精筛", command=self._open_refined, state="disabled",
+            buttons, text="打开精筛", command=self._open_refined, state="disabled",
         )
         self.open_refined_button.pack(side="left", padx=(8, 0))
+
+    def _refresh_batches(self, preferred_batch: str | None = None) -> None:
+        self.batches: dict[str, Path] = {}
+        output = self.output_directory.get().strip()
+        if output:
+            try:
+                self.batches = saved_initial_batches(Path(output).expanduser())
+            except (OSError, RuntimeError) as error:
+                self._log(f"无法读取采集批次：{error}")
+        self.batch_selector.configure(values=tuple(self.batches))
+        batch = preferred_batch if preferred_batch in self.batches else next(iter(self.batches), "")
+        self.batch_selector.set(batch)
+        self._select_batch()
+
+    def _select_batch(self, _event: tk.Event[ttk.Combobox] | None = None) -> None:
+        self.result = self.batches.get(self.batch_selector.get())
+        self._refresh_rounds()
+
+    def _refresh_rounds(self, preferred_workbook: Path | None = None) -> None:
+        self.rounds: dict[str, ExclusionResult] = {}
+        if self.result is not None:
+            try:
+                self.rounds = saved_exclusion_rounds(self.result)
+            except OSError as error:
+                self._log(f"无法读取排除轮次：{error}")
+        self.round_selector.configure(values=tuple(self.rounds))
+        selected = next((key for key, result in self.rounds.items() if result.refined_workbook == preferred_workbook),
+                        next(iter(self.rounds), ""))
+        self.round_selector.set(selected)
+        self._select_round()
+
+    def _select_round(self, _event: tk.Event[ttk.Combobox] | None = None) -> None:
+        self.exclusion_result = self.rounds.get(self.round_selector.get())
+        self._refresh_result_buttons()
 
     def _refresh_result_buttons(self) -> None:
         has_initial = self.result is not None
         idle = self.start_button.instate(["!disabled"])
+        self.output_entry.configure(state="normal" if idle else "disabled")
+        self.output_button.configure(state="normal" if idle else "disabled")
+        self.batch_selector.configure(state="readonly" if idle and self.batches else "disabled")
+        self.round_selector.configure(state="readonly" if idle and self.rounds else "disabled")
         self.open_button.configure(state="normal" if has_initial else "disabled")
         self.exclude_button.configure(state="normal" if has_initial and idle else "disabled")
         round_state = "normal" if self.exclusion_result is not None else "disabled"
@@ -308,8 +364,6 @@ class CollectorWindow(ttk.Frame):
             messagebox.showerror("采集设置", str(error), parent=self)
             return
 
-        self.result = None
-        self.exclusion_result = None
         stop = Event()
         self.stop = stop
         self.operation = "采集"
@@ -373,10 +427,10 @@ class CollectorWindow(ttk.Frame):
                 self.stop_button.configure(text="中断采集", state="disabled")
                 self.start_button.configure(state="normal")
                 if isinstance(event, CollectionResult):
-                    self.result = event.workbook
+                    self._refresh_batches(event.batch_id)
                     self.status.set(event.status.value)
                 elif isinstance(event, ExclusionResult):
-                    self.exclusion_result = event
+                    self._refresh_rounds(event.refined_workbook)
                     self.status.set("智能排除已中断" if stop_requested or event.interrupted else "智能排除完成")
                 else:
                     self.status.set("失败")
