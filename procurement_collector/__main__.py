@@ -368,6 +368,7 @@ class CollectorWindow(ttk.Frame):
                 if isinstance(event, str):
                     self._log(event)
                     continue
+                stop_requested = self.stop is not None and self.stop.is_set()
                 self.stop = None
                 self.stop_button.configure(text="中断采集", state="disabled")
                 self.start_button.configure(state="normal")
@@ -376,7 +377,7 @@ class CollectorWindow(ttk.Frame):
                     self.status.set(event.status.value)
                 elif isinstance(event, ExclusionResult):
                     self.exclusion_result = event
-                    self.status.set("智能排除已中断" if event.interrupted else "智能排除完成")
+                    self.status.set("智能排除已中断" if stop_requested or event.interrupted else "智能排除完成")
                 else:
                     self.status.set("失败")
                     self._log(f"{self.operation}失败：{event}")

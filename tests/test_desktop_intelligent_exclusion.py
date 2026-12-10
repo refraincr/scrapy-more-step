@@ -119,21 +119,10 @@ class DesktopIntelligentExclusionTest(TestCase):
             root.withdraw()
             try:
                 window = CollectorWindow(root)
-                window.keywords_path = Path(directory) / "keywords.json"
-                window.keywords_path.write_text(json.dumps({
-                    "included": ["办公桌椅", "智慧", "网络", "系统", "数字化", "视频监控"],
-                    "excluded_phrases": [],
-                }), encoding="utf-8")
-                window.output_directory.set(directory)
-                window.start_date.set(DAY.isoformat())
-                window.end_date.set(DAY.isoformat())
-                window.source_options[jiangxi_procurement.SOURCE][0].set(True)
                 self.assertTrue(window.exclude_button.instate(["disabled"]))
-                window.start_button.invoke()
-                self.wait_for_idle(root, window)
+                initial = self.collect_initial(root, window, Path(directory))
                 self.assertEqual(received, [])
                 window.open_button.invoke()
-                (initial,) = Path(directory).glob("*.xlsx")
                 open_file.assert_called_once_with(initial)
                 initial_contents = initial.read_bytes()
                 initial_rows = self.read_rows(initial, "初筛结果", HEADERS)
@@ -218,20 +207,9 @@ class DesktopIntelligentExclusionTest(TestCase):
         ):
             root = tk.Tk()
             root.withdraw()
+            window = CollectorWindow(root)
             try:
-                window = CollectorWindow(root)
-                window.keywords_path = Path(directory) / "keywords.json"
-                window.keywords_path.write_text(json.dumps({
-                    "included": ["办公桌椅", "智慧", "网络", "系统", "数字化", "视频监控"],
-                    "excluded_phrases": [],
-                }), encoding="utf-8")
-                window.output_directory.set(directory)
-                window.start_date.set(DAY.isoformat())
-                window.end_date.set(DAY.isoformat())
-                window.source_options[jiangxi_procurement.SOURCE][0].set(True)
-                window.start_button.invoke()
-                self.wait_for_idle(root, window)
-                (initial,) = Path(directory).glob("*.xlsx")
+                initial = self.collect_initial(root, window, Path(directory))
                 initial_contents = initial.read_bytes()
                 initial_rows = self.read_rows(initial, "初筛结果", HEADERS)
                 self.assertEqual([row[0] for row in initial_rows], [*TITLES, INTENT])
@@ -268,6 +246,21 @@ class DesktopIntelligentExclusionTest(TestCase):
                     self.wait_for_idle(root, window)
                 finally:
                     root.destroy()
+
+    def collect_initial(self, root: tk.Tk, window: CollectorWindow, directory: Path) -> Path:
+        window.keywords_path = directory / "keywords.json"
+        window.keywords_path.write_text(json.dumps({
+            "included": ["办公桌椅", "智慧", "网络", "系统", "数字化", "视频监控"],
+            "excluded_phrases": [],
+        }), encoding="utf-8")
+        window.output_directory.set(str(directory))
+        window.start_date.set(DAY.isoformat())
+        window.end_date.set(DAY.isoformat())
+        window.source_options[jiangxi_procurement.SOURCE][0].set(True)
+        window.start_button.invoke()
+        self.wait_for_idle(root, window)
+        (initial,) = directory.glob("*.xlsx")
+        return initial
 
     def wait_for_idle(self, root: tk.Tk, window: CollectorWindow) -> None:
         deadline = monotonic() + 5

@@ -37,11 +37,11 @@ def run_intelligent_exclusion(
         raise ValueError("请选择带有采集批次号的初筛文件。")
     records = read_initial_notices(initial_workbook)
     stop_event = stop if stop is not None else Event()
-    interrupted_message = "智能排除已中断"
 
     def send_if_running(request: Request, timeout: float) -> bytes:
+        # Passing this check admits the request as in flight.
         if stop_event.is_set():
-            raise ModelError(interrupted_message)
+            raise ModelError("智能排除已中断")
         return send_model_request(request, timeout)
 
     def judge(record: SourcedNotice) -> ScreenedNotice:
@@ -50,17 +50,17 @@ def run_intelligent_exclusion(
             # The Jiangxi source saves these rows only after a project name passes initial screening.
             return ScreenedNotice(record, ScreeningStatus.RETAINED)
         if stop_event.is_set():
-            return ScreenedNotice(record, ScreeningStatus.UNDECIDED, interrupted_message)
+            return ScreenedNotice(record, ScreeningStatus.UNDECIDED)
         try:
             reason = exclusion_reason(title, settings, send_if_running)
         except ModelError as error:
-            row = ScreenedNotice(record, ScreeningStatus.UNDECIDED, str(error))
-        else:
-            row = (ScreenedNotice(record, ScreeningStatus.RETAINED) if reason is None
-                   else ScreenedNotice(record, ScreeningStatus.EXCLUDED, reason))
+            return ScreenedNotice(record, ScreeningStatus.UNDECIDED, None if stop_event.is_set() else str(error))
+        # Commit the parsed decision only while the round is still running.
         if stop_event.is_set():
-            return ScreenedNotice(record, ScreeningStatus.UNDECIDED, interrupted_message)
-        return row
+            return ScreenedNotice(record, ScreeningStatus.UNDECIDED)
+        if reason is None:
+            return ScreenedNotice(record, ScreeningStatus.RETAINED)
+        return ScreenedNotice(record, ScreeningStatus.EXCLUDED, reason)
 
     excluded: list[ScreenedNotice] = []
     retained: list[ScreenedNotice] = []
@@ -70,7 +70,7 @@ def run_intelligent_exclusion(
                 excluded.append(row)
             else:
                 retained.append(row)
-                if row.status is ScreeningStatus.UNDECIDED and row.reason != interrupted_message:
+                if row.status is ScreeningStatus.UNDECIDED and row.reason is not None:
                     report(f"{row.record.notice.title} · 未完成判断 · {row.reason}")
 
     directory = initial_workbook.parent
@@ -99,6 +99,5 @@ def run_intelligent_exclusion(
             excluded_path.rename(excluded_draft)
             raise
     interrupted = stop_event.is_set()
-    status = interrupted_message if interrupted else "智能排除完成"
-    report(f"{status} · 排除 {len(excluded)} 条 · 精筛 {len(retained)} 条")
+    report(f"本轮结果已保存 · 排除 {len(excluded)} 条 · 精筛 {len(retained)} 条")
     return ExclusionResult(excluded_path, refined_path, interrupted)
