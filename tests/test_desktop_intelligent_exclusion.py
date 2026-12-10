@@ -61,7 +61,7 @@ class DesktopIntelligentExclusionTest(TestCase):
         release_requests = Event()
         active = peak = 0
         keep_all = False
-        reason = "标题明确仅采购普通办公家具"
+        reason = "标题明确仅采购普通办公家具。\n配套安装也属于家具采购。"
 
         def send(request: Request, timeout: float) -> bytes:
             nonlocal active, peak
@@ -73,6 +73,7 @@ class DesktopIntelligentExclusionTest(TestCase):
             system, user = body["messages"]
             self.assertEqual(system["role"], "system")
             self.assertIn("能源托管", system["content"])
+            self.assertIn("网络弱电", system["content"])
             self.assertEqual(user["role"], "user")
             payload = json.loads(user["content"])
             title = payload["title"]

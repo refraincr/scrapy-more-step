@@ -21,6 +21,10 @@ WAIT_SECONDS = 120
 OpenSearch = Callable[[str], AbstractContextManager[Request]]
 
 
+def is_intent_title(title: str) -> bool:
+    return "采购意向" in title
+
+
 def source(
     start: date, end: date, max_pages: int, *,
     stop: Event | None = None, report: Callable[[str], None] = print, open_search: OpenSearch | None = None,
@@ -141,7 +145,7 @@ def _read_notices(
                 if stop.is_set():
                     return
                 location = f"第 {position} 条公告（{row['title']}）"
-                intent = "采购意向" in row["title"]
+                intent = is_intent_title(row["title"])
                 try:
                     notice = _notice(row, start, end, None if intent else matches_title)
                 except SiteError as error:

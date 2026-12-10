@@ -15,7 +15,7 @@ from .heimao import SOURCE, FetchHtml, fetch_html, read_notices
 from .keywords import default_keywords, trim_keywords
 from .model import ModelError, ModelSettings, SendModelRequest, refine_title, send_request
 from .sources import CollectionSource, MatchesTitle, Notice, PageProgress, SiteError
-from .workbooks import ScreeningStatus, SourcedNotice, write_notice_sheet
+from .workbooks import ScreenedNotice, ScreeningStatus, SourcedNotice, write_notice_sheet
 
 
 class CollectionStatus(StrEnum):
@@ -232,11 +232,11 @@ def _save_workbook(
     workbook = Workbook(iso_dates=True)
     main = workbook["Sheet"]
     main.title = "初筛结果" if batch_id is not None else "采集结果"
-    write_notice_sheet(main, ((notice, status, None) for notice in rows))
+    write_notice_sheet(main, (ScreenedNotice(notice, status) for notice in rows))
     if reviews is not None:
         sheet = workbook.create_sheet("待复核")
         write_notice_sheet(
-            sheet, ((notice, ScreeningStatus.NEEDS_REVIEW, reason) for notice, reason in reviews),
+            sheet, (ScreenedNotice(notice, ScreeningStatus.NEEDS_REVIEW, reason) for notice, reason in reviews),
             reason_header="模型失败原因",
         )
     filename = f"采购公告-{batch_id}-初筛.xlsx" if batch_id is not None else f"采购公告-{_new_batch_id()}.xlsx"

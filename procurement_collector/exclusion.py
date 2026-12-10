@@ -10,9 +10,9 @@ from uuid import uuid4
 
 from openpyxl import Workbook
 
-from .jiangxi_procurement import SOURCE as JIANGXI_PROCUREMENT
+from . import jiangxi_procurement
 from .model import MODEL_CONCURRENCY, ModelError, ModelSettings, SendModelRequest, exclusion_reason, send_request
-from .workbooks import ScreeningStatus, SourcedNotice, read_initial_notices, write_notice_sheet
+from .workbooks import ScreenedNotice, ScreeningStatus, SourcedNotice, read_initial_notices, write_notice_sheet
 
 
 @dataclass(frozen=True)
@@ -33,30 +33,29 @@ def run_intelligent_exclusion(
         raise ValueError("请选择带有采集批次号的初筛文件。")
     records = read_initial_notices(initial_workbook)
 
-    def judge(record: SourcedNotice) -> tuple[ScreeningStatus, str | None]:
+    def judge(record: SourcedNotice) -> ScreenedNotice:
         title = record.notice.title
-        if record.source == JIANGXI_PROCUREMENT and "采购意向" in title:
+        if record.source == jiangxi_procurement.SOURCE and jiangxi_procurement.is_intent_title(title):
             # The Jiangxi source saves these rows only after a project name passes initial screening.
-            return ScreeningStatus.RETAINED, None
+            return ScreenedNotice(record, ScreeningStatus.RETAINED)
         try:
             reason = exclusion_reason(title, settings, send_model_request)
         except ModelError as error:
-            return ScreeningStatus.UNDECIDED, str(error)
+            return ScreenedNotice(record, ScreeningStatus.UNDECIDED, str(error))
         if reason is None:
-            return ScreeningStatus.RETAINED, None
-        return ScreeningStatus.EXCLUDED, reason
+            return ScreenedNotice(record, ScreeningStatus.RETAINED)
+        return ScreenedNotice(record, ScreeningStatus.EXCLUDED, reason)
 
-    excluded: list[tuple[SourcedNotice, ScreeningStatus, str | None]] = []
-    retained: list[tuple[SourcedNotice, ScreeningStatus, str | None]] = []
+    excluded: list[ScreenedNotice] = []
+    retained: list[ScreenedNotice] = []
     with ThreadPoolExecutor(max_workers=MODEL_CONCURRENCY) as executor:
-        for record, (status, reason) in zip(records, executor.map(judge, records), strict=True):
-            row = (record, status, reason)
-            if status is ScreeningStatus.EXCLUDED:
+        for row in executor.map(judge, records):
+            if row.status is ScreeningStatus.EXCLUDED:
                 excluded.append(row)
             else:
                 retained.append(row)
-                if status is ScreeningStatus.UNDECIDED:
-                    report(f"{record.notice.title} · 未完成判断 · {reason}")
+                if row.status is ScreeningStatus.UNDECIDED:
+                    report(f"{row.record.notice.title} · 未完成判断 · {row.reason}")
 
     directory = initial_workbook.parent
     batch = initial_workbook.stem.removesuffix("-初筛")

@@ -32,6 +32,13 @@ class SourcedNotice:
     notice: Notice
 
 
+@dataclass(frozen=True)
+class ScreenedNotice:
+    record: SourcedNotice
+    status: ScreeningStatus
+    reason: str | None = None
+
+
 def read_initial_notices(path: Path) -> list[SourcedNotice]:
     records: list[SourcedNotice] = []
     with closing(load_workbook(path, read_only=True)) as workbook:
@@ -54,7 +61,7 @@ def read_initial_notices(path: Path) -> list[SourcedNotice]:
 
 def write_notice_sheet(
     sheet: Worksheet,
-    rows: Iterable[tuple[SourcedNotice, ScreeningStatus, str | None]],
+    rows: Iterable[ScreenedNotice],
     *,
     reason_header: str | None = None,
 ) -> None:
@@ -70,10 +77,10 @@ def write_notice_sheet(
     for column, width in zip("ABCDEFG"[:len(widths)], widths, strict=True):
         sheet.column_dimensions[column].width = width
 
-    for record, status, reason in rows:
-        notice = record.notice
-        values = (notice.title, notice.published, record.source, notice.category, notice.link, status.value)
-        sheet.append((*values, reason) if reason_header is not None else values)
+    for row in rows:
+        notice = row.record.notice
+        values = (notice.title, notice.published, row.record.source, notice.category, notice.link, row.status.value)
+        sheet.append((*values, row.reason) if reason_header is not None else values)
         for cell in sheet[sheet.max_row]:
             if isinstance(cell.value, str):
                 cell.data_type = "s"
