@@ -16,7 +16,7 @@ from . import ccgp, heimao, intermediary, jiangxi_bidding, jiangxi_emall, xindia
 from . import jiangxi_procurement, jingdezhen_sunshine
 from .collection import CollectionResult, CollectionSettings, run_collection
 from .credentials import forget_model_credential, load_saved_model, save_model_credential
-from .keywords import load_keywords, save_keywords
+from .keywords import KeywordSettings, load_keyword_settings, save_keyword_settings, trim_keywords
 from .model import ModelSettings
 from .sources import CollectionSource
 
@@ -53,7 +53,7 @@ class CollectorWindow(ttk.Frame):
         self.result: Path | None = None
         self.stop: Event | None = None
         local_app_data = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-        self.keywords_path = local_app_data / "procurement-notice-collector" / "keywords.txt"
+        self.keywords_path = local_app_data / "procurement-notice-collector" / "keywords.json"
         today = date.today()
         self.source_options = {
             name: (tk.BooleanVar(value=name == heimao.SOURCE), tk.StringVar(value="10"))
@@ -182,10 +182,10 @@ class CollectorWindow(ttk.Frame):
         window.grab_set()
         window.focus_set()
 
-    def _load_keywords(self) -> tuple[str, ...] | None:
+    def _load_keywords(self) -> KeywordSettings | None:
         try:
-            return load_keywords(self.keywords_path)
-        except (OSError, UnicodeError) as error:
+            return load_keyword_settings(self.keywords_path)
+        except (OSError, ValueError) as error:
             messagebox.showerror("关键词设置", f"无法读取关键词：{error}", parent=self)
             return None
 
@@ -197,34 +197,51 @@ class CollectorWindow(ttk.Frame):
         window = tk.Toplevel(self)
         window.title("关键词设置")
         window.transient(self.winfo_toplevel())
-        window.columnconfigure(0, weight=1)
-        window.rowconfigure(1, weight=1)
-        ttk.Label(window, text="每行一个关键词。留空时，采集不会匹配任何公告。").grid(
+        window.columnconfigure(0, weight=1, uniform="keywords")
+        window.columnconfigure(1, weight=1, uniform="keywords")
+        window.rowconfigure(2, weight=1)
+        ttk.Label(window, text="每行一项。完全落在排除短语内的关键词命中无效。").grid(
             row=0, column=0, columnspan=2, sticky="w", padx=12, pady=(12, 8)
         )
-        editor = tk.Text(window, height=13, width=38, wrap="word", undo=True, font=("Microsoft YaHei UI", 10))
-        editor.grid(row=1, column=0, sticky="nsew", padx=(12, 0))
-        scroll = ttk.Scrollbar(window, command=editor.yview)
-        scroll.grid(row=1, column=1, sticky="ns", padx=(0, 12))
-        editor.configure(yscrollcommand=scroll.set)
-        editor.insert("1.0", "\n".join(keywords))
-        editor.edit_reset()
+        editors: list[tk.Text] = []
+        for column, (label, terms) in enumerate((
+            ("纳入关键词", keywords.included),
+            ("排除短语", keywords.excluded_phrases),
+        )):
+            ttk.Label(window, text=label).grid(row=1, column=column, sticky="w", padx=12)
+            area = ttk.Frame(window)
+            area.grid(row=2, column=column, sticky="nsew", padx=12, pady=(4, 0))
+            area.columnconfigure(0, weight=1)
+            area.rowconfigure(0, weight=1)
+            editor = tk.Text(area, height=13, width=28, wrap="word", undo=True, font=("Microsoft YaHei UI", 10))
+            editor.grid(row=0, column=0, sticky="nsew")
+            scroll = ttk.Scrollbar(area, command=editor.yview)
+            scroll.grid(row=0, column=1, sticky="ns")
+            editor.configure(yscrollcommand=scroll.set)
+            editor.insert("1.0", "\n".join(terms))
+            editor.edit_reset()
+            editors.append(editor)
+        included, excluded = editors
 
         def save() -> None:
+            settings = KeywordSettings(
+                trim_keywords(included.get("1.0", "end-1c").splitlines()),
+                trim_keywords(excluded.get("1.0", "end-1c").splitlines()),
+            )
             try:
-                save_keywords(self.keywords_path, editor.get("1.0", "end-1c"))
-            except (OSError, UnicodeError) as error:
+                save_keyword_settings(self.keywords_path, settings)
+            except OSError as error:
                 messagebox.showerror("关键词设置", f"无法保存关键词：{error}", parent=window)
                 return
             window.destroy()
 
         buttons = ttk.Frame(window)
-        buttons.grid(row=2, column=0, columnspan=2, sticky="e", padx=12, pady=12)
+        buttons.grid(row=3, column=0, columnspan=2, sticky="e", padx=12, pady=12)
         ttk.Button(buttons, text="保存", command=save).pack(side="left", padx=(0, 8))
         ttk.Button(buttons, text="取消", command=window.destroy).pack(side="left")
         window.bind("<Escape>", lambda event: window.destroy())
         window.grab_set()
-        editor.focus_set()
+        included.focus_set()
 
     def _start(self) -> None:
         selected_sources = {name: pages for name, (selected, pages) in self.source_options.items() if selected.get()}
@@ -257,7 +274,7 @@ class CollectorWindow(ttk.Frame):
         try:
             settings = CollectionSettings(
                 start, end, max(page_limits.values()), Path(output).expanduser(),
-                keywords=keywords,
+                keywords=keywords.included, excluded_phrases=keywords.excluded_phrases,
             )
         except (ValueError, RuntimeError) as error:
             messagebox.showerror("采集设置", str(error), parent=self)

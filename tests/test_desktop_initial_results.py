@@ -1,3 +1,4 @@
+import json
 import sys
 import tkinter as tk
 from collections.abc import Generator, Iterator
@@ -62,15 +63,9 @@ class InitialResultsTest(TestCase):
 @skipUnless(sys.platform == "win32", "Windows Tk desktop")
 class DesktopInitialResultsTest(TestCase):
     def test_start_and_open_the_latest_complete_partial_and_interrupted_batches(self) -> None:
-        for expected in ("完成", "部分站点未完成", "中断"):
-            with self.subTest(expected=expected):
-                self._check_tk_batch(expected)
-
-    def _check_tk_batch(self, expected: str) -> None:
         ready_to_stop = Event()
         release_source = Event()
-        partial = expected == "部分站点未完成"
-        interrupted = expected == "中断"
+        expected = "完成"
 
         def intent_row(title: str) -> ReaderRow:
             return {"title": title, "url": INTENT_LINK, "day": DAY.isoformat(),
@@ -79,30 +74,34 @@ class DesktopInitialResultsTest(TestCase):
         @contextmanager
         def open_search(_url: str, *, stop: Event) -> Iterator[Request]:
             rows = [intent_row(INTENT), intent_row("机房采购意向")]
-            if partial:
+            if expected == "部分站点未完成":
                 rows += [intent_row("无法打开的采购意向"), intent_row("项目名称缺失的采购意向")]
             rows.append({"title": "机房维护", "url": INTENT_LINK.replace("836661f4", "cdc055c3"),
                          "day": DAY.isoformat(), "category": "采购公告", "identity": "机房维护", "error": ""})
+            replies: dict[str, ReaderReply] = {
+                f"search {DAY.isoformat()} {DAY.isoformat()}": {},
+                "read 1": {"rows": rows, "last": True},
+                "return": {},
+            }
+            projects = {"open 1": ["办公桌椅", "机房改造", "机房监控"], "open 2": ["办公桌椅"], "open 4": []}
             position = ""
 
             def request(command: str) -> ReaderReply:
                 nonlocal position
-                if command.startswith("open "):
+                if command == "open 3":
+                    raise SiteError("公告行没有可调用的详情入口。")
+                if command in projects:
                     position = command
-                    if position == "open 3":
-                        raise SiteError("公告行没有可调用的详情入口。")
-                if command == "read 1":
-                    return {"rows": rows, "last": True}
+                    return {}
                 if command == "detail projects":
-                    projects = {"open 1": ["办公桌椅", "机房改造", "机房监控"], "open 2": ["办公桌椅"], "open 4": []}
                     return {"projects": projects[position]}
-                return {}
+                return replies[command]
 
             yield request
 
         def read_first_source(_fetch: heimao.FetchHtml, _max_pages: int) -> Generator[SourceEvent, None, None]:
-            yield MATCH
-            if interrupted:
+            yield from fixture_notices()
+            if expected == "中断":
                 ready_to_stop.set()
                 release_source.wait(5)
 
@@ -122,33 +121,42 @@ class DesktopInitialResultsTest(TestCase):
                 window.model_settings = ModelSettings(api_key="fixture")
                 window.keywords_path = Path(directory) / window.keywords_path.name
                 window.keywords_path.with_suffix(".txt").write_text("机房\n", encoding="utf-8")
+                keyword_settings = {"included": ["机房"], "excluded_phrases": ["机房家具"]}
+                window.keywords_path.with_suffix(".json").write_text(json.dumps(keyword_settings), encoding="utf-8")
                 window.output_directory.set(directory)
                 window.start_date.set(DAY.isoformat())
                 window.end_date.set(DAY.isoformat())
                 window.source_options[jiangxi_procurement.SOURCE][0].set(True)
-                window.start_button.invoke()
-                if interrupted:
-                    self.assertTrue(ready_to_stop.wait(5))
-                    window.stop_button.invoke()
-                    release_source.set()
-                deadline = monotonic() + 5
-                while window.start_button.instate(["disabled"]) and monotonic() < deadline:
-                    root.update()
-                    sleep(0.01)
-                show_error.assert_not_called()
-                refine.assert_not_called()
-                self.assertEqual(window.status.get(), expected, window.log.get("1.0", "end"))
-                self.assertEqual(window.open_button.cget("text"), "打开初筛")
-                window.open_button.invoke()
-                (workbook_path,) = Path(directory).glob("*.xlsx")
-                open_file.assert_called_once_with(workbook_path)
-                with closing(load_workbook(workbook_path)) as workbook:
-                    titles = [cell.value for cell in workbook["初筛结果"]["A"]]
-                    self.assertEqual(titles[1:], [MATCH.title] if interrupted else [MATCH.title, INTENT, "机房维护"])
-                if partial:
+                saved_files: set[Path] = set()
+                for expected in ("完成", "部分站点未完成", "中断"):
+                    window.start_button.invoke()
+                    if expected == "中断":
+                        self.assertTrue(ready_to_stop.wait(5))
+                        window.stop_button.invoke()
+                        release_source.set()
+                    deadline = monotonic() + 5
+                    while window.start_button.instate(["disabled"]) and monotonic() < deadline:
+                        root.update()
+                        sleep(0.01)
+                    show_error.assert_not_called()
+                    refine.assert_not_called()
                     log = window.log.get("1.0", "end")
-                    self.assertIn("公告行没有可调用的详情入口", log)
-                    self.assertIn("未读到采购项目名称", log)
+                    self.assertEqual(window.status.get(), expected, log)
+                    self.assertEqual(window.open_button.cget("text"), "打开初筛")
+                    window.open_button.invoke()
+                    new_files = set(Path(directory).glob("*.xlsx"))
+                    self.assertTrue(saved_files <= new_files)
+                    (workbook_path,) = new_files - saved_files
+                    saved_files = new_files
+                    open_file.assert_called_once_with(workbook_path)
+                    open_file.reset_mock()
+                    with closing(load_workbook(workbook_path)) as workbook:
+                        titles = [cell.value for cell in workbook["初筛结果"]["A"]][1:]
+                        expected_titles = [MATCH.title] if expected == "中断" else [MATCH.title, INTENT, "机房维护"]
+                        self.assertEqual(titles, expected_titles)
+                    if expected == "部分站点未完成":
+                        self.assertIn("公告行没有可调用的详情入口", log)
+                        self.assertIn("未读到采购项目名称", log)
             finally:
                 release_source.set()
                 root.destroy()
