@@ -54,6 +54,7 @@ class CollectorWindow(ttk.Frame):
         self.result: Path | None = None
         self.exclusion_result: ExclusionResult | None = None
         self.stop: Event | None = None
+        self.operation = ""
         local_app_data = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
         self.keywords_path = local_app_data / "procurement-notice-collector" / "keywords.json"
         today = date.today()
@@ -311,6 +312,7 @@ class CollectorWindow(ttk.Frame):
         self.exclusion_result = None
         stop = Event()
         self.stop = stop
+        self.operation = "采集"
         self.start_button.configure(state="disabled")
         self.stop_button.configure(state="normal")
         self._refresh_result_buttons()
@@ -340,17 +342,21 @@ class CollectorWindow(ttk.Frame):
     def _start_exclusion(self) -> None:
         if self.result is None or self.start_button.instate(["disabled"]):
             return
+        stop = Event()
+        self.stop = stop
+        self.operation = "智能排除"
         self.start_button.configure(state="disabled")
+        self.stop_button.configure(text="中断智能排除", state="normal")
         self._refresh_result_buttons()
         self.status.set("智能排除中")
         self._log(f"开始智能排除 · {self.result.name}")
-        Thread(target=self._exclude, args=(self.result, self.model_settings), daemon=True).start()
+        Thread(target=self._exclude, args=(self.result, self.model_settings, stop), daemon=True).start()
         self.after(100, self._poll)
 
-    def _exclude(self, initial_workbook: Path, settings: ModelSettings) -> None:
+    def _exclude(self, initial_workbook: Path, settings: ModelSettings, stop: Event) -> None:
         try:
             self.events.put(run_intelligent_exclusion(
-                initial_workbook, settings, report=self.events.put, send_model_request=send_request,
+                initial_workbook, settings, report=self.events.put, send_model_request=send_request, stop=stop,
             ))
         except Exception as error:
             self.events.put(error)
@@ -362,20 +368,18 @@ class CollectorWindow(ttk.Frame):
                 if isinstance(event, str):
                     self._log(event)
                     continue
-                collecting = self.stop is not None
                 self.stop = None
-                self.stop_button.configure(state="disabled")
+                self.stop_button.configure(text="中断采集", state="disabled")
                 self.start_button.configure(state="normal")
                 if isinstance(event, CollectionResult):
                     self.result = event.workbook
                     self.status.set(event.status.value)
                 elif isinstance(event, ExclusionResult):
                     self.exclusion_result = event
-                    self.status.set("智能排除完成")
+                    self.status.set("智能排除已中断" if event.interrupted else "智能排除完成")
                 else:
                     self.status.set("失败")
-                    operation = "采集" if collecting else "智能排除"
-                    self._log(f"{operation}失败：{event}")
+                    self._log(f"{self.operation}失败：{event}")
                 self._refresh_result_buttons()
                 return
         except Empty:

@@ -183,6 +183,92 @@ class DesktopIntelligentExclusionTest(TestCase):
                 release_requests.set()
                 root.destroy()
 
+    def test_interrupted_exclusion_opens_results_with_completed_and_pending_notices(self) -> None:
+        received: list[str] = []
+        lock = Lock()
+        first_four_started = Event()
+        next_request_started = Event()
+        release_pending = Event()
+        reason = "标题明确仅采购普通办公家具。"
+
+        def send(request: Request, _timeout: float) -> bytes:
+            assert isinstance(request.data, bytes)
+            title = json.loads(json.loads(request.data)["messages"][1]["content"])["title"]
+            with lock:
+                received.append(title)
+                if len(received) == 4:
+                    first_four_started.set()
+                if len(received) == 5:
+                    next_request_started.set()
+            if title == TITLES[0]:
+                self.assertTrue(first_four_started.wait(5))
+            else:
+                self.assertTrue(release_pending.wait(5))
+            decision = json.dumps({"decision": "排除", "reason": reason})
+            return json.dumps({"choices": [{"message": {"content": decision}}]}).encode()
+
+        with (
+            TemporaryDirectory() as directory,
+            patch("procurement_collector.__main__.load_saved_model",
+                  return_value=ModelSettings("https://model.example/v1", "test-model", "fixture")),
+            patch("procurement_collector.heimao.read_notices", fixed_notices),
+            patch("procurement_collector.jiangxi_procurement.open_reader", fixed_intent),
+            patch("procurement_collector.__main__.send_request", send),
+            patch("procurement_collector.__main__.os.startfile") as open_file,
+        ):
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                window = CollectorWindow(root)
+                window.keywords_path = Path(directory) / "keywords.json"
+                window.keywords_path.write_text(json.dumps({
+                    "included": ["办公桌椅", "智慧", "网络", "系统", "数字化", "视频监控"],
+                    "excluded_phrases": [],
+                }), encoding="utf-8")
+                window.output_directory.set(directory)
+                window.start_date.set(DAY.isoformat())
+                window.end_date.set(DAY.isoformat())
+                window.source_options[jiangxi_procurement.SOURCE][0].set(True)
+                window.start_button.invoke()
+                self.wait_for_idle(root, window)
+                (initial,) = Path(directory).glob("*.xlsx")
+                initial_contents = initial.read_bytes()
+                initial_rows = self.read_rows(initial, "初筛结果", HEADERS)
+                self.assertEqual([row[0] for row in initial_rows], [*TITLES, INTENT])
+
+                window.exclude_button.invoke()
+                self.assertTrue(next_request_started.wait(5))
+                self.assertTrue(window.stop_button.instate(["!disabled"]))
+                self.assertEqual(window.stop_button.cget("text"), "中断智能排除")
+                window.stop_button.invoke()
+                self.assertEqual(window.status.get(), "中断中")
+                self.assertTrue(window.stop_button.instate(["disabled"]))
+                release_pending.set()
+                self.wait_for_idle(root, window)
+                self.assertEqual(window.status.get(), "智能排除已中断", window.log.get("1.0", "end"))
+                self.assertCountEqual(received, TITLES[:5])
+
+                window.open_button.invoke()
+                open_file.assert_called_once_with(initial)
+                window.open_excluded_button.invoke()
+                (excluded,) = open_file.call_args.args
+                window.open_refined_button.invoke()
+                (refined,) = open_file.call_args.args
+                self.assertEqual(set(Path(directory).glob("*.xlsx")), {initial, excluded, refined})
+                self.assertEqual(self.read_rows(excluded, "排除结果", (*HEADERS, "排除理由")),
+                                 [(*initial_rows[0][:5], "已排除", reason)])
+                self.assertEqual(self.read_rows(refined, "精筛结果", HEADERS), [
+                    *((*row[:5], "未完成判断") for row in initial_rows[1:-1]),
+                    (*initial_rows[-1][:5], "保留"),
+                ])
+                self.assertEqual(initial.read_bytes(), initial_contents)
+            finally:
+                release_pending.set()
+                try:
+                    self.wait_for_idle(root, window)
+                finally:
+                    root.destroy()
+
     def wait_for_idle(self, root: tk.Tk, window: CollectorWindow) -> None:
         deadline = monotonic() + 5
         while window.start_button.instate(["disabled"]) and monotonic() < deadline:
