@@ -6,16 +6,19 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from re import compile, escape
+from sys import platform
 from tempfile import TemporaryDirectory
 from threading import Event
 from urllib.request import Request
-from uuid import uuid4
 
 from openpyxl import Workbook
 
 from . import jiangxi_procurement
 from .model import MODEL_CONCURRENCY, ModelError, ModelSettings, SendModelRequest, exclusion_reason, send_request
-from .workbooks import ScreenedNotice, ScreeningStatus, SourcedNotice, read_initial_notices, write_notice_sheet
+from .workbooks import (
+    COLLECTION_FILENAME_PREFIX, INITIAL_WORKBOOK_SUFFIX, WORKBOOK_ID_PATTERN,
+    ScreenedNotice, ScreeningStatus, SourcedNotice, new_workbook_id, read_initial_notices, write_notice_sheet,
+)
 
 
 @dataclass(frozen=True)
@@ -25,14 +28,16 @@ class ExclusionResult:
     interrupted: bool = False
 
 
-_RUN_ID = r"\d{8}-\d{6}-[a-f0-9]{8}"
-_INITIAL_FILENAME = compile(rf"采购公告-({_RUN_ID})-初筛\.xlsx")
+_INITIAL_FILENAME = compile(rf"{escape(COLLECTION_FILENAME_PREFIX)}({WORKBOOK_ID_PATTERN})"
+                            rf"{escape(INITIAL_WORKBOOK_SUFFIX)}")
+_EXCLUDED_SUFFIX = "-排除.xlsx"
+_REFINED_SUFFIX = "-精筛.xlsx"
 
 
 def saved_initial_batches(directory: Path) -> dict[str, Path]:
     """List desktop batches in the output folder, newest first."""
     batches = {}
-    for workbook in directory.glob("采购公告-*-初筛.xlsx"):
+    for workbook in directory.glob(f"{COLLECTION_FILENAME_PREFIX}*{INITIAL_WORKBOOK_SUFFIX}"):
         match = _INITIAL_FILENAME.fullmatch(workbook.name)
         if match and workbook.is_file():
             batches[match[1]] = workbook
@@ -41,21 +46,24 @@ def saved_initial_batches(directory: Path) -> dict[str, Path]:
 
 def saved_exclusion_rounds(initial_workbook: Path) -> dict[str, ExclusionResult]:
     """List complete exclusion/refinement pairs for this batch, newest first."""
-    batch = initial_workbook.stem.removesuffix("-初筛")
-    filename = compile(rf"{escape(batch)}-({_RUN_ID})-精筛\.xlsx")
+    batch = initial_workbook.name.removesuffix(INITIAL_WORKBOOK_SUFFIX)
+    filename = compile(rf"{escape(batch)}-({WORKBOOK_ID_PATTERN}){escape(_REFINED_SUFFIX)}")
     rounds = {}
-    for refined in initial_workbook.parent.glob("采购公告-*-精筛.xlsx"):
+    for refined in initial_workbook.parent.glob(f"{COLLECTION_FILENAME_PREFIX}*{_REFINED_SUFFIX}"):
         match = filename.fullmatch(refined.name)
         if match and refined.is_file():
-            excluded = refined.with_name(f"{batch}-{match[1]}-排除.xlsx")
+            excluded = refined.with_name(f"{batch}-{match[1]}{_EXCLUDED_SUFFIX}")
             if excluded.is_file():
                 rounds[match[1]] = ExclusionResult(excluded, refined)
     return dict(sorted(rounds.items(), key=lambda item: _run_sort_key(item[0], item[1].refined_workbook), reverse=True))
 
 
 def _run_sort_key(run_id: str, workbook: Path) -> tuple[str, int, str]:
-    # File timestamps break ties between IDs generated in the same second.
-    return run_id[:15], workbook.stat().st_mtime_ns, run_id
+    # Windows creation time breaks ties for older IDs saved with second precision.
+    stat = workbook.stat()
+    fallback = stat.st_ctime_ns if platform == "win32" else stat.st_mtime_ns
+    created: int = getattr(stat, "st_birthtime_ns", fallback)
+    return run_id.rsplit("-", 1)[0], created, run_id
 
 
 def run_intelligent_exclusion(
@@ -67,7 +75,7 @@ def run_intelligent_exclusion(
     stop: Event | None = None,
 ) -> ExclusionResult:
     """Use the saved initial workbook as the source of truth for the round."""
-    if not initial_workbook.name.endswith("-初筛.xlsx"):
+    if not initial_workbook.name.endswith(INITIAL_WORKBOOK_SUFFIX):
         raise ValueError("请选择带有采集批次号的初筛文件。")
     records = read_initial_notices(initial_workbook)
     stop_event = stop if stop is not None else Event()
@@ -108,10 +116,10 @@ def run_intelligent_exclusion(
                     report(f"{row.record.notice.title} · 未完成判断 · {row.reason}")
 
     directory = initial_workbook.parent
-    batch = initial_workbook.stem.removesuffix("-初筛")
-    round_id = f"{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
-    excluded_path = directory / f"{batch}-{round_id}-排除.xlsx"
-    refined_path = directory / f"{batch}-{round_id}-精筛.xlsx"
+    batch = initial_workbook.name.removesuffix(INITIAL_WORKBOOK_SUFFIX)
+    round_id = new_workbook_id(datetime.now(), include_microseconds=True)
+    excluded_path = directory / f"{batch}-{round_id}{_EXCLUDED_SUFFIX}"
+    refined_path = directory / f"{batch}-{round_id}{_REFINED_SUFFIX}"
     excluded_book = Workbook(iso_dates=True)
     excluded_sheet = excluded_book["Sheet"]
     excluded_sheet.title = "排除结果"

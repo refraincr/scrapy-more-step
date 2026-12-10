@@ -136,13 +136,14 @@ class CollectorWindow(ttk.Frame):
     def _build_result_actions(self, parent: ttk.Frame) -> None:
         selectors = ttk.Frame(parent, style=parent.cget("style"))
         selectors.pack(fill="x", pady=(0, 6))
+        selectors.columnconfigure((0, 1), weight=1)
         self.batch_selector = ttk.Combobox(selectors, width=24)
-        self.round_selector = ttk.Combobox(selectors, width=24)
+        self.round_selector = ttk.Combobox(selectors, width=31)
         for column, (label, selector) in enumerate((
             ("采集批次", self.batch_selector), ("排除轮次", self.round_selector),
         )):
             ttk.Label(selectors, text=label).grid(row=0, column=column, sticky="w")
-            selector.grid(row=1, column=column, sticky="w", padx=(0, 8), pady=(2, 0))
+            selector.grid(row=1, column=column, sticky="ew", padx=(0, 8) if column == 0 else 0, pady=(2, 0))
         self.batch_selector.bind("<<ComboboxSelected>>", self._select_batch)
         self.round_selector.bind("<<ComboboxSelected>>", self._select_round)
 
@@ -178,7 +179,7 @@ class CollectorWindow(ttk.Frame):
         self.result = self.batches.get(self.batch_selector.get())
         self._refresh_rounds()
 
-    def _refresh_rounds(self, preferred_workbook: Path | None = None) -> None:
+    def _refresh_rounds(self, preferred_refined: Path | None = None) -> None:
         self.rounds: dict[str, ExclusionResult] = {}
         if self.result is not None:
             try:
@@ -186,7 +187,7 @@ class CollectorWindow(ttk.Frame):
             except OSError as error:
                 self._log(f"无法读取排除轮次：{error}")
         self.round_selector.configure(values=tuple(self.rounds))
-        selected = next((key for key, result in self.rounds.items() if result.refined_workbook == preferred_workbook),
+        selected = next((key for key, result in self.rounds.items() if result.refined_workbook == preferred_refined),
                         next(iter(self.rounds), ""))
         self.round_selector.set(selected)
         self._select_round()

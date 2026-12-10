@@ -7,7 +7,6 @@ from enum import StrEnum
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
-from uuid import uuid4
 
 from openpyxl import Workbook
 
@@ -15,7 +14,10 @@ from .heimao import SOURCE, FetchHtml, fetch_html, read_notices
 from .keywords import default_keywords, trim_keywords
 from .model import ModelError, ModelSettings, SendModelRequest, refine_title, send_request
 from .sources import CollectionSource, MatchesTitle, Notice, PageProgress, SiteError
-from .workbooks import ScreenedNotice, ScreeningStatus, SourcedNotice, write_notice_sheet
+from .workbooks import (
+    COLLECTION_FILENAME_PREFIX, INITIAL_WORKBOOK_SUFFIX, ScreenedNotice, ScreeningStatus, SourcedNotice,
+    new_workbook_id, write_notice_sheet,
+)
 
 
 class CollectionStatus(StrEnum):
@@ -122,7 +124,7 @@ def run_collection(
 ) -> CollectionResult:
     """Collect notices. Desktop runs save keyword matches as an initial batch."""
     model = None if initial_only else settings.model
-    batch_id = _new_batch_id() if initial_only else None
+    batch_id = new_workbook_id(datetime.now()) if initial_only else None
     settings.output_directory.mkdir(parents=True, exist_ok=True)
     configured_keywords = default_keywords() if settings.keywords is None else trim_keywords(settings.keywords)
     keywords = tuple(word.casefold() for word in configured_keywords)
@@ -220,11 +222,6 @@ def _match_spans(text: str, term: str) -> Iterator[tuple[int, int]]:
         start = text.find(term, start + 1)
 
 
-def _new_batch_id() -> str:
-    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    return f"{timestamp}-{uuid4().hex[:8]}"
-
-
 def _save_workbook(
     directory: Path, rows: list[SourcedNotice], status: ScreeningStatus,
     reviews: list[tuple[SourcedNotice, str]] | None, batch_id: str | None,
@@ -239,7 +236,8 @@ def _save_workbook(
             sheet, (ScreenedNotice(notice, ScreeningStatus.NEEDS_REVIEW, reason) for notice, reason in reviews),
             reason_header="模型失败原因",
         )
-    filename = f"采购公告-{batch_id}-初筛.xlsx" if batch_id is not None else f"采购公告-{_new_batch_id()}.xlsx"
+    suffix = f"{batch_id}{INITIAL_WORKBOOK_SUFFIX}" if batch_id is not None else f"{new_workbook_id(datetime.now())}.xlsx"
+    filename = COLLECTION_FILENAME_PREFIX + suffix
     output = directory / filename
     with TemporaryDirectory(dir=directory) as temporary:
         draft = Path(temporary) / output.name

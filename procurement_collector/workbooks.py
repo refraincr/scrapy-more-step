@@ -3,9 +3,10 @@
 from collections.abc import Iterable
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from enum import StrEnum
 from pathlib import Path
+from uuid import uuid4
 
 from openpyxl import load_workbook
 from openpyxl.styles import Font, PatternFill
@@ -15,6 +16,14 @@ from .sources import Notice
 
 
 HEADERS = ("公告标题", "发布日期", "公告来源", "公告类型", "详情链接", "筛选状态")
+COLLECTION_FILENAME_PREFIX = "采购公告-"
+INITIAL_WORKBOOK_SUFFIX = "-初筛.xlsx"
+WORKBOOK_ID_PATTERN = r"\d{8}-\d{6}(?:\.\d{6})?-[a-f0-9]{8}"
+
+
+def new_workbook_id(timestamp: datetime, *, include_microseconds: bool = False) -> str:
+    timestamp_format = "%Y%m%d-%H%M%S.%f" if include_microseconds else "%Y%m%d-%H%M%S"
+    return f"{timestamp:{timestamp_format}}-{uuid4().hex[:8]}"
 
 
 class ScreeningStatus(StrEnum):
