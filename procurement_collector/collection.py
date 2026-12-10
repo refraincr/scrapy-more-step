@@ -10,19 +10,12 @@ from threading import Event
 from uuid import uuid4
 
 from openpyxl import Workbook
-from openpyxl.styles import Font, PatternFill
-from openpyxl.worksheet.worksheet import Worksheet
 
 from .heimao import SOURCE, FetchHtml, fetch_html, read_notices
 from .keywords import default_keywords, trim_keywords
 from .model import ModelError, ModelSettings, SendModelRequest, refine_title, send_request
 from .sources import CollectionSource, MatchesTitle, Notice, PageProgress, SiteError
-
-
-class ScreeningStatus(StrEnum):
-    KEYWORD_ONLY = "仅初筛"
-    MODEL_APPROVED = "模型通过"
-    NEEDS_REVIEW = "待复核"
+from .workbooks import ScreeningStatus, SourcedNotice, write_notice_sheet
 
 
 class CollectionStatus(StrEnum):
@@ -58,12 +51,6 @@ class CollectionResult:
     @property
     def complete(self) -> bool:
         return self.status is CollectionStatus.COMPLETE
-
-
-@dataclass(frozen=True)
-class _SourcedNotice:
-    source: str
-    notice: Notice
 
 
 @dataclass
@@ -144,8 +131,8 @@ def run_collection(
     def matches_keywords(text: str) -> bool:
         return _matches_keywords(text, keywords, excluded_phrases)
 
-    rows: list[_SourcedNotice] = []
-    reviews: list[tuple[_SourcedNotice, str]] = []
+    rows: list[SourcedNotice] = []
+    reviews: list[tuple[SourcedNotice, str]] = []
     seen: set[tuple[str, str]] = set()
     collection_status = CollectionStatus.COMPLETE
     stop = stop if stop is not None else Event()
@@ -169,7 +156,7 @@ def run_collection(
                 continue
             if notice.link:
                 seen.add(key)
-            record = _SourcedNotice(source.name, notice)
+            record = SourcedNotice(source.name, notice)
             try:
                 if model is None or _refine_notice(screening_texts, model, send_model_request):
                     rows.append(record)
@@ -211,7 +198,7 @@ def _refine_notice(
     return False
 
 
-def _report_export_warnings(record: _SourcedNotice, report: Callable[[str], None]) -> None:
+def _report_export_warnings(record: SourcedNotice, report: Callable[[str], None]) -> None:
     for warning in record.notice.export_warnings:
         report(f"{record.source} · {record.notice.title} · {warning} Excel 对应字段留空。")
 
@@ -239,16 +226,19 @@ def _new_batch_id() -> str:
 
 
 def _save_workbook(
-    directory: Path, rows: list[_SourcedNotice], status: ScreeningStatus,
-    reviews: list[tuple[_SourcedNotice, str]] | None, batch_id: str | None,
+    directory: Path, rows: list[SourcedNotice], status: ScreeningStatus,
+    reviews: list[tuple[SourcedNotice, str]] | None, batch_id: str | None,
 ) -> Path:
     workbook = Workbook(iso_dates=True)
     main = workbook["Sheet"]
     main.title = "初筛结果" if batch_id is not None else "采集结果"
-    _write_sheet(main, status, ((notice, None) for notice in rows))
+    write_notice_sheet(main, ((notice, status, None) for notice in rows))
     if reviews is not None:
         sheet = workbook.create_sheet("待复核")
-        _write_sheet(sheet, ScreeningStatus.NEEDS_REVIEW, reviews)
+        write_notice_sheet(
+            sheet, ((notice, ScreeningStatus.NEEDS_REVIEW, reason) for notice, reason in reviews),
+            reason_header="模型失败原因",
+        )
     filename = f"采购公告-{batch_id}-初筛.xlsx" if batch_id is not None else f"采购公告-{_new_batch_id()}.xlsx"
     output = directory / filename
     with TemporaryDirectory(dir=directory) as temporary:
@@ -256,37 +246,3 @@ def _save_workbook(
         workbook.save(draft)
         draft.rename(output)
     return output
-
-
-def _write_sheet(
-    sheet: Worksheet, status: ScreeningStatus, rows: Iterable[tuple[_SourcedNotice, str | None]],
-) -> None:
-    review = status is ScreeningStatus.NEEDS_REVIEW
-    headers: tuple[str, ...] = ("公告标题", "发布日期", "公告来源", "公告类型", "详情链接", "筛选状态")
-    widths: tuple[int, ...] = (64, 14, 19, 19, 53, 14)
-    if review:
-        headers += ("模型失败原因",)
-        widths += (32,)
-    sheet.append(headers)
-    for header in sheet[1]:
-        header.font = Font(name="Microsoft YaHei", size=10, bold=True, color="FFFFFF")
-        header.fill = PatternFill("solid", fgColor="25466B")
-    for column, width in zip("ABCDEFG"[:len(widths)], widths, strict=True):
-        sheet.column_dimensions[column].width = width
-
-    for record, reason in rows:
-        notice = record.notice
-        values = (notice.title, notice.published, record.source, notice.category, notice.link, status.value)
-        sheet.append((*values, reason) if review else values)
-        for cell in sheet[sheet.max_row]:
-            if isinstance(cell.value, str):
-                cell.data_type = "s"
-            cell.font = Font(name="Microsoft YaHei", size=10)
-        sheet.cell(sheet.max_row, 2).number_format = "yyyy-mm-dd"
-        if notice.link:
-            link_cell = sheet.cell(sheet.max_row, 5)
-            link_cell.hyperlink = notice.link
-            link_cell.font = Font(name="Microsoft YaHei", size=10, color="1260A1", underline="single")
-
-    sheet.freeze_panes = "A2"
-    sheet.auto_filter.ref = sheet.dimensions

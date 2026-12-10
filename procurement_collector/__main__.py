@@ -16,8 +16,9 @@ from . import ccgp, heimao, intermediary, jiangxi_bidding, jiangxi_emall, xindia
 from . import jiangxi_procurement, jingdezhen_sunshine
 from .collection import CollectionResult, CollectionSettings, run_collection
 from .credentials import forget_model_credential, load_saved_model, save_model_credential
+from .exclusion import ExclusionResult, run_intelligent_exclusion
 from .keywords import KeywordSettings, load_keyword_settings, save_keyword_settings, trim_keywords
-from .model import ModelSettings
+from .model import ModelSettings, send_request
 from .sources import CollectionSource
 
 
@@ -48,9 +49,10 @@ class CollectorWindow(ttk.Frame):
         super().__init__(root, padding=18)
         self.pack(fill="both", expand=True)
         self.columnconfigure(0, weight=1)
-        self.rowconfigure(4, weight=1)
-        self.events: Queue[str | CollectionResult | Exception] = Queue()
+        self.rowconfigure(5, weight=1)
+        self.events: Queue[str | CollectionResult | ExclusionResult | Exception] = Queue()
         self.result: Path | None = None
+        self.exclusion_result: ExclusionResult | None = None
         self.stop: Event | None = None
         local_app_data = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
         self.keywords_path = local_app_data / "procurement-notice-collector" / "keywords.json"
@@ -101,13 +103,15 @@ class CollectorWindow(ttk.Frame):
         self.start_button.pack(side="left")
         self.stop_button = ttk.Button(actions, text="中断采集", command=self._interrupt, state="disabled")
         self.stop_button.pack(side="left", padx=(8, 0))
-        self.open_button = ttk.Button(actions, text="打开初筛", command=self._open_result, state="disabled")
-        self.open_button.pack(side="left", padx=8)
-        ttk.Button(actions, text="关键词设置", command=self._edit_keywords).pack(side="left")
+        ttk.Button(actions, text="关键词设置", command=self._edit_keywords).pack(side="left", padx=(8, 0))
         ttk.Button(actions, text="模型设置", command=self._edit_model).pack(side="left")
 
+        results = ttk.Frame(self)
+        results.grid(row=4, column=0, sticky="w", pady=(0, 10))
+        self._build_result_actions(results)
+
         log = ttk.LabelFrame(self, text="运行日志", padding=10)
-        log.grid(row=4, column=0, sticky="nsew")
+        log.grid(row=5, column=0, sticky="nsew")
         log.rowconfigure(0, weight=1)
         log.columnconfigure(0, weight=1)
         self.log = tk.Text(log, height=10, width=52, state="disabled", wrap="word")
@@ -123,6 +127,29 @@ class CollectorWindow(ttk.Frame):
             if saved_model is not None:
                 self.model_settings = saved_model
                 self.remember_model_key = True
+
+    def _build_result_actions(self, parent: ttk.Frame) -> None:
+        self.open_button = ttk.Button(parent, text="打开初筛", command=self._open_result, state="disabled")
+        self.open_button.pack(side="left")
+        self.exclude_button = ttk.Button(parent, text="智能排除", command=self._start_exclusion, state="disabled")
+        self.exclude_button.pack(side="left", padx=(8, 0))
+        self.open_excluded_button = ttk.Button(
+            parent, text="打开排除", command=self._open_excluded, state="disabled",
+        )
+        self.open_excluded_button.pack(side="left", padx=(8, 0))
+        self.open_refined_button = ttk.Button(
+            parent, text="打开精筛", command=self._open_refined, state="disabled",
+        )
+        self.open_refined_button.pack(side="left", padx=(8, 0))
+
+    def _refresh_result_buttons(self) -> None:
+        has_initial = self.result is not None
+        idle = self.start_button.instate(["!disabled"])
+        self.open_button.configure(state="normal" if has_initial else "disabled")
+        self.exclude_button.configure(state="normal" if has_initial and idle else "disabled")
+        round_state = "normal" if self.exclusion_result is not None else "disabled"
+        self.open_excluded_button.configure(state=round_state)
+        self.open_refined_button.configure(state=round_state)
 
     def _choose_directory(self) -> None:
         current = Path(self.output_directory.get()).expanduser()
@@ -281,11 +308,12 @@ class CollectorWindow(ttk.Frame):
             return
 
         self.result = None
+        self.exclusion_result = None
         stop = Event()
         self.stop = stop
         self.start_button.configure(state="disabled")
         self.stop_button.configure(state="normal")
-        self.open_button.configure(state="disabled")
+        self._refresh_result_buttons()
         self.status.set("采集中")
         self.log.configure(state="normal")
         self.log.delete("1.0", "end")
@@ -309,6 +337,24 @@ class CollectorWindow(ttk.Frame):
         except Exception as error:
             self.events.put(error)
 
+    def _start_exclusion(self) -> None:
+        if self.result is None or self.start_button.instate(["disabled"]):
+            return
+        self.start_button.configure(state="disabled")
+        self._refresh_result_buttons()
+        self.status.set("智能排除中")
+        self._log(f"开始智能排除 · {self.result.name}")
+        Thread(target=self._exclude, args=(self.result, self.model_settings), daemon=True).start()
+        self.after(100, self._poll)
+
+    def _exclude(self, initial_workbook: Path, settings: ModelSettings) -> None:
+        try:
+            self.events.put(run_intelligent_exclusion(
+                initial_workbook, settings, report=self.events.put, send_model_request=send_request,
+            ))
+        except Exception as error:
+            self.events.put(error)
+
     def _poll(self) -> None:
         try:
             while True:
@@ -316,16 +362,21 @@ class CollectorWindow(ttk.Frame):
                 if isinstance(event, str):
                     self._log(event)
                     continue
+                collecting = self.stop is not None
                 self.stop = None
                 self.stop_button.configure(state="disabled")
                 self.start_button.configure(state="normal")
                 if isinstance(event, CollectionResult):
                     self.result = event.workbook
                     self.status.set(event.status.value)
-                    self.open_button.configure(state="normal")
+                elif isinstance(event, ExclusionResult):
+                    self.exclusion_result = event
+                    self.status.set("智能排除完成")
                 else:
                     self.status.set("失败")
-                    self._log(f"采集失败：{event}")
+                    operation = "采集" if collecting else "智能排除"
+                    self._log(f"{operation}失败：{event}")
+                self._refresh_result_buttons()
                 return
         except Empty:
             self.after(100, self._poll)
@@ -337,12 +388,22 @@ class CollectorWindow(ttk.Frame):
         self.log.see("end")
 
     def _open_result(self) -> None:
-        if self.result is None:
-            return
+        if self.result is not None:
+            self._open_workbook(self.result, "打开初筛")
+
+    def _open_excluded(self) -> None:
+        if self.exclusion_result is not None:
+            self._open_workbook(self.exclusion_result.excluded_workbook, "打开排除")
+
+    def _open_refined(self) -> None:
+        if self.exclusion_result is not None:
+            self._open_workbook(self.exclusion_result.refined_workbook, "打开精筛")
+
+    def _open_workbook(self, workbook: Path, title: str) -> None:
         try:
-            os.startfile(self.result)
+            os.startfile(workbook)
         except OSError as error:
-            messagebox.showerror("打开初筛", f"无法打开 {self.result}\n{error}", parent=self)
+            messagebox.showerror(title, f"无法打开 {workbook}\n{error}", parent=self)
 
 
 def main() -> None:
