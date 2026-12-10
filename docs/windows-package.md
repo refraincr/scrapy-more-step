@@ -4,6 +4,8 @@
 
 在 64 位 Windows 上使用 64 位 Python 和 uv。准备完整的 Chrome for Testing `145.0.7632.6` Windows x64 目录。项目根目录已有 `browser\chrome.exe` 时可直接使用它。交付目录必须是一个新目录。
 
+构建验收版本前，检出已纳入 #02–#11 前置改动的源码，其中 #10 需要 Chrome 扩展版本。#12 验收包使用 2026-12-10 的工作区构建，包含当时尚未提交的关键词设置及站点适配改动。构建脚本会检查景德镇阳光采购平台扩展是否已随包暂存。详见 [#12 验收记录](../.scratch/procurement-notice-collector/issues/12-windows-package-acceptance.md)。
+
 ```powershell
 uv run --locked --no-dev --with 'pyinstaller==6.22.0' python -m scripts.build_windows .\browser 'D:\Build\公告采集'
 ```
