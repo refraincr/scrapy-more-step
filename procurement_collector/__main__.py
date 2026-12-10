@@ -63,7 +63,6 @@ class CollectorWindow(ttk.Frame):
         self.end_date = tk.StringVar(value=today.isoformat())
         self.output_directory = tk.StringVar(value=str(Path.home() / "Documents" / "公告采集"))
         self.status = tk.StringVar(value="就绪")
-        self.model_enabled = tk.BooleanVar(value=True)
         self.model_settings = ModelSettings()
         self.remember_model_key = False
 
@@ -102,10 +101,9 @@ class CollectorWindow(ttk.Frame):
         self.start_button.pack(side="left")
         self.stop_button = ttk.Button(actions, text="中断采集", command=self._interrupt, state="disabled")
         self.stop_button.pack(side="left", padx=(8, 0))
-        self.open_button = ttk.Button(actions, text="打开结果", command=self._open_result, state="disabled")
+        self.open_button = ttk.Button(actions, text="打开初筛", command=self._open_result, state="disabled")
         self.open_button.pack(side="left", padx=8)
         ttk.Button(actions, text="关键词设置", command=self._edit_keywords).pack(side="left")
-        ttk.Checkbutton(actions, text="模型精筛", variable=self.model_enabled).pack(side="left", padx=(14, 8))
         ttk.Button(actions, text="模型设置", command=self._edit_model).pack(side="left")
 
         log = ttk.LabelFrame(self, text="运行日志", padding=10)
@@ -260,7 +258,6 @@ class CollectorWindow(ttk.Frame):
             settings = CollectionSettings(
                 start, end, max(page_limits.values()), Path(output).expanduser(),
                 keywords=keywords,
-                model=self.model_settings if self.model_enabled.get() else None,
             )
         except (ValueError, RuntimeError) as error:
             messagebox.showerror("采集设置", str(error), parent=self)
@@ -276,8 +273,6 @@ class CollectorWindow(ttk.Frame):
         self.log.configure(state="normal")
         self.log.delete("1.0", "end")
         self.log.configure(state="disabled")
-        if settings.model is not None and not settings.model.api_key:
-            self._log("尚未设置模型密钥，初筛命中将进入「待复核」。")
         builders = _source_builders(stop=stop, report=self.events.put)
         sources = [builders[name](start, end, limit) for name, limit in page_limits.items()]
         Thread(target=self._collect, args=(settings, sources, stop), daemon=True).start()
@@ -292,7 +287,8 @@ class CollectorWindow(ttk.Frame):
 
     def _collect(self, settings: CollectionSettings, sources: list[CollectionSource], stop: Event) -> None:
         try:
-            self.events.put(run_collection(settings, report=self.events.put, sources=sources, stop=stop))
+            self.events.put(run_collection(settings, report=self.events.put, sources=sources, stop=stop,
+                                           initial_only=True))
         except Exception as error:
             self.events.put(error)
 
@@ -329,7 +325,7 @@ class CollectorWindow(ttk.Frame):
         try:
             os.startfile(self.result)
         except OSError as error:
-            messagebox.showerror("打开结果", f"无法打开 {self.result}\n{error}", parent=self)
+            messagebox.showerror("打开初筛", f"无法打开 {self.result}\n{error}", parent=self)
 
 
 def main() -> None:

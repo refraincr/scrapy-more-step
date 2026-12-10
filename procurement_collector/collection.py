@@ -53,6 +53,7 @@ class CollectionResult:
     workbook: Path
     row_count: int
     status: CollectionStatus
+    batch_id: str | None = None
 
     @property
     def complete(self) -> bool:
@@ -130,8 +131,11 @@ def run_collection(
     send_model_request: SendModelRequest = send_request,
     sources: Iterable[CollectionSource] | None = None,
     stop: Event | None = None,
+    initial_only: bool = False,
 ) -> CollectionResult:
-    """The same entry point is used by the desktop and by fixed-input tests."""
+    """Collect notices. Desktop runs save keyword matches as an initial batch."""
+    model = None if initial_only else settings.model
+    batch_id = _new_batch_id() if initial_only else None
     settings.output_directory.mkdir(parents=True, exist_ok=True)
     configured_keywords = default_keywords() if settings.keywords is None else trim_keywords(settings.keywords)
     keywords = tuple(word.casefold() for word in configured_keywords)
@@ -167,15 +171,15 @@ def run_collection(
                 seen.add(key)
             record = _SourcedNotice(source.name, notice)
             try:
-                if settings.model is None or _refine_notice(screening_texts, settings.model, send_model_request):
+                if model is None or _refine_notice(screening_texts, model, send_model_request):
                     rows.append(record)
                     _report_export_warnings(record, report)
             except ModelError as error:
                 reviews.append((record, str(error)))
         if progress.failed:
             collection_status = CollectionStatus.PARTIAL
-    status = ScreeningStatus.KEYWORD_ONLY if settings.model is None else ScreeningStatus.MODEL_APPROVED
-    output = _save_workbook(settings.output_directory, rows, status, reviews if settings.model is not None else None)
+    status = ScreeningStatus.KEYWORD_ONLY if model is None else ScreeningStatus.MODEL_APPROVED
+    output = _save_workbook(settings.output_directory, rows, status, reviews if model is not None else None, batch_id)
     if reviews:
         report(f"{len(reviews)} 条公告未获得模型结论，已写入「待复核」。")
     if stop.is_set():
@@ -188,7 +192,7 @@ def run_collection(
                 f" · 已完成 {progress.completed_pages} 页"
             )
     report(f"已导出 {len(rows)} 条结果（{status}） · {output}")
-    return CollectionResult(output, len(rows), collection_status)
+    return CollectionResult(output, len(rows), collection_status, batch_id)
 
 
 def _refine_notice(
@@ -229,19 +233,24 @@ def _match_spans(text: str, term: str) -> Iterator[tuple[int, int]]:
         start = text.find(term, start + 1)
 
 
+def _new_batch_id() -> str:
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    return f"{timestamp}-{uuid4().hex[:8]}"
+
+
 def _save_workbook(
     directory: Path, rows: list[_SourcedNotice], status: ScreeningStatus,
-    reviews: list[tuple[_SourcedNotice, str]] | None,
+    reviews: list[tuple[_SourcedNotice, str]] | None, batch_id: str | None,
 ) -> Path:
     workbook = Workbook(iso_dates=True)
     main = workbook["Sheet"]
-    main.title = "采集结果"
+    main.title = "初筛结果" if batch_id is not None else "采集结果"
     _write_sheet(main, status, ((notice, None) for notice in rows))
     if reviews is not None:
         sheet = workbook.create_sheet("待复核")
         _write_sheet(sheet, ScreeningStatus.NEEDS_REVIEW, reviews)
-    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    output = directory / f"采购公告-{timestamp}-{uuid4().hex[:8]}.xlsx"
+    filename = f"采购公告-{batch_id}-初筛.xlsx" if batch_id is not None else f"采购公告-{_new_batch_id()}.xlsx"
+    output = directory / filename
     with TemporaryDirectory(dir=directory) as temporary:
         draft = Path(temporary) / output.name
         workbook.save(draft)

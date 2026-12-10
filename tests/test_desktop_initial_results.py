@@ -1,0 +1,154 @@
+import sys
+import tkinter as tk
+from collections.abc import Generator, Iterator
+from contextlib import closing, contextmanager
+from datetime import date
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+from time import monotonic, sleep
+from unittest import TestCase, skipUnless
+from unittest.mock import Mock, patch
+
+from openpyxl import load_workbook
+
+from procurement_collector import heimao, jiangxi_procurement
+from procurement_collector.__main__ import CollectorWindow
+from procurement_collector.collection import CollectionSettings, run_collection
+from procurement_collector.model import ModelSettings
+from procurement_collector.sources import CollectionSource, Notice, SiteError, SourceEvent
+from procurement_collector.sunshine_uia import ReaderReply, ReaderRow, Request
+
+
+DAY = date(2026, 12, 9)
+LINK = "https://example.com/notice/100"
+HEADERS = ("公告标题", "发布日期", "公告来源", "公告类型", "详情链接", "筛选状态")
+MATCH = Notice("机房改造采购公告", DAY, "采购公告", LINK)
+INTENT = "某单位政府采购意向公告"
+INTENT_LINK = "https://zfcg.jxf.gov.cn/maincms-web/articleJx?type=article&id=836661f4-9ba9-4bc2-917d-8b3cc87f3732"
+
+
+def fixture_notices() -> Generator[SourceEvent, None, None]:
+    yield Notice("机房家具采购公告", DAY, "采购公告", "")
+    yield MATCH
+    yield Notice("机房改造重复公告", DAY, "采购公告", LINK)
+    yield Notice("普通桌椅采购公告", DAY, "采购公告", "")
+
+
+class InitialResultsTest(TestCase):
+    def test_configured_model_is_never_called_and_keyword_exclusions_still_apply(self) -> None:
+        send = Mock(side_effect=AssertionError("初筛不得发送模型请求"))
+        with TemporaryDirectory() as directory:
+            settings = CollectionSettings(DAY, DAY, 1, Path(directory), keywords=("机房",),
+                                          excluded_phrases=("机房家具",), model=ModelSettings(api_key="fixture"))
+            result = run_collection(settings, report=lambda _: None, initial_only=True, send_model_request=send,
+                                    sources=[CollectionSource("甲站", fixture_notices),
+                                             CollectionSource("乙站", fixture_notices)])
+            send.assert_not_called()
+            self.assertRegex(result.workbook.name, r"^采购公告-\d{8}-\d{6}-[a-f0-9]{8}-初筛\.xlsx$")
+            self.assertEqual(result.workbook.name, f"采购公告-{result.batch_id}-初筛.xlsx")
+            self.assertEqual(list(Path(directory).glob("*.xlsx")), [result.workbook])
+            with closing(load_workbook(result.workbook)) as workbook:
+                self.assertEqual(workbook.sheetnames, ["初筛结果"])
+                sheet = workbook["初筛结果"]
+                self.assertEqual(list(sheet.values), [
+                    HEADERS,
+                    (MATCH.title, DAY, "甲站", MATCH.category, LINK, "仅初筛"),
+                    (MATCH.title, DAY, "乙站", MATCH.category, LINK, "仅初筛"),
+                ])
+                self.assertEqual(getattr(sheet["E2"].hyperlink, "target", None), LINK)
+
+
+@skipUnless(sys.platform == "win32", "Windows Tk desktop")
+class DesktopInitialResultsTest(TestCase):
+    def test_start_and_open_the_latest_complete_partial_and_interrupted_batches(self) -> None:
+        for expected in ("完成", "部分站点未完成", "中断"):
+            with self.subTest(expected=expected):
+                self._check_tk_batch(expected)
+
+    def _check_tk_batch(self, expected: str) -> None:
+        ready_to_stop = Event()
+        release_source = Event()
+        partial = expected == "部分站点未完成"
+        interrupted = expected == "中断"
+
+        def intent_row(title: str) -> ReaderRow:
+            return {"title": title, "url": INTENT_LINK, "day": DAY.isoformat(),
+                    "category": "采购意向", "identity": title, "error": ""}
+
+        @contextmanager
+        def open_search(_url: str, *, stop: Event) -> Iterator[Request]:
+            rows = [intent_row(INTENT), intent_row("机房采购意向")]
+            if partial:
+                rows += [intent_row("无法打开的采购意向"), intent_row("项目名称缺失的采购意向")]
+            rows.append({"title": "机房维护", "url": INTENT_LINK.replace("836661f4", "cdc055c3"),
+                         "day": DAY.isoformat(), "category": "采购公告", "identity": "机房维护", "error": ""})
+            position = ""
+
+            def request(command: str) -> ReaderReply:
+                nonlocal position
+                if command.startswith("open "):
+                    position = command
+                    if position == "open 3":
+                        raise SiteError("公告行没有可调用的详情入口。")
+                if command == "read 1":
+                    return {"rows": rows, "last": True}
+                if command == "detail projects":
+                    projects = {"open 1": ["办公桌椅", "机房改造", "机房监控"], "open 2": ["办公桌椅"], "open 4": []}
+                    return {"projects": projects[position]}
+                return {}
+
+            yield request
+
+        def read_first_source(_fetch: heimao.FetchHtml, _max_pages: int) -> Generator[SourceEvent, None, None]:
+            yield MATCH
+            if interrupted:
+                ready_to_stop.set()
+                release_source.wait(5)
+
+        with (
+            TemporaryDirectory() as directory,
+            patch("procurement_collector.__main__.load_saved_model", return_value=None),
+            patch("procurement_collector.jiangxi_procurement.open_reader", open_search),
+            patch("procurement_collector.heimao.read_notices", read_first_source),
+            patch("procurement_collector.collection.refine_title", return_value=False) as refine,
+            patch("procurement_collector.__main__.os.startfile") as open_file,
+            patch("procurement_collector.__main__.messagebox.showerror") as show_error,
+        ):
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                window = CollectorWindow(root)
+                window.model_settings = ModelSettings(api_key="fixture")
+                window.keywords_path = Path(directory) / window.keywords_path.name
+                window.keywords_path.with_suffix(".txt").write_text("机房\n", encoding="utf-8")
+                window.output_directory.set(directory)
+                window.start_date.set(DAY.isoformat())
+                window.end_date.set(DAY.isoformat())
+                window.source_options[jiangxi_procurement.SOURCE][0].set(True)
+                window.start_button.invoke()
+                if interrupted:
+                    self.assertTrue(ready_to_stop.wait(5))
+                    window.stop_button.invoke()
+                    release_source.set()
+                deadline = monotonic() + 5
+                while window.start_button.instate(["disabled"]) and monotonic() < deadline:
+                    root.update()
+                    sleep(0.01)
+                show_error.assert_not_called()
+                refine.assert_not_called()
+                self.assertEqual(window.status.get(), expected, window.log.get("1.0", "end"))
+                self.assertEqual(window.open_button.cget("text"), "打开初筛")
+                window.open_button.invoke()
+                (workbook_path,) = Path(directory).glob("*.xlsx")
+                open_file.assert_called_once_with(workbook_path)
+                with closing(load_workbook(workbook_path)) as workbook:
+                    titles = [cell.value for cell in workbook["初筛结果"]["A"]]
+                    self.assertEqual(titles[1:], [MATCH.title] if interrupted else [MATCH.title, INTENT, "机房维护"])
+                if partial:
+                    log = window.log.get("1.0", "end")
+                    self.assertIn("公告行没有可调用的详情入口", log)
+                    self.assertIn("未读到采购项目名称", log)
+            finally:
+                release_source.set()
+                root.destroy()
