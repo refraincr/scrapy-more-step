@@ -6,13 +6,15 @@ from collections.abc import Iterator, Mapping
 from datetime import date, datetime
 from hashlib import sha256
 from pathlib import Path
+from typing import NamedTuple
 
 import pymysql
 from openpyxl import load_workbook
 
 from procuring_party import Detail, read_detail
 from procurement_collector import xindian
-from procurement_collector.collection import CollectionResult, CollectionSettings, CollectionStatus, ScreeningStatus
+from procurement_collector.collection import CollectionResult, CollectionSettings, CollectionStatus
+from procurement_collector.workbooks import HEADERS, ScreeningStatus
 
 
 RUN_STATUS = {
@@ -20,7 +22,6 @@ RUN_STATUS = {
     CollectionStatus.PARTIAL: "partial",
     CollectionStatus.INTERRUPTED: "interrupted",
 }
-RESULT_HEADERS = ("公告标题", "发布日期", "公告来源", "公告类型", "详情链接", "筛选状态")
 
 UPSERT_NOTICE = """
     INSERT INTO notices (
@@ -95,17 +96,17 @@ def start_run(settings: CollectionSettings, sources: tuple[str, ...]) -> int:
 
 
 def finish_run(
-    run_id: int, result: CollectionResult, *, xindian_links: Mapping[str, str],
+    run_id: int, result: CollectionResult, *, xindian_links: Mapping[str, str], failed_sources: tuple[str, ...],
 ) -> tuple[int, int]:
     collected, reviews = read_results(result.workbook, run_id)
     if len(collected) != result.row_count:
         raise ValueError("采集结果数量与导出记录不一致")
     # A consistent key order avoids taking row locks in reverse order on overlapping runs.
-    rows = sorted(collected + reviews, key=lambda row: (row[2], row[7]))
+    rows = sorted(collected + reviews, key=lambda row: (row.source, row.link_hash))
     details: dict[tuple[str, str], Detail] = {}
     enriched_rows = []
     for row in rows:
-        source, link = row[2], row[4]
+        source, link = row.source, row.link
         key = (source, link)
         if key not in details:
             detail_link = xindian_links.get(link, link) if source == xindian.SOURCE else link
@@ -124,7 +125,7 @@ def finish_run(
             WHERE id = %s
             """,
             (RUN_STATUS[result.status], len(collected), len(reviews),
-             json.dumps(result.failed_sources, ensure_ascii=False), run_id),
+             json.dumps(failed_sources, ensure_ascii=False), run_id),
         )
         connection.commit()
     return len(reviews), sum(detail.failure is not None for detail in details.values())
@@ -143,7 +144,17 @@ def fail_run(run_id: int, reason: str) -> None:
         connection.commit()
 
 
-type NoticeRow = tuple[str, date, str, str, str, str, str | None, bytes, int, int]
+class NoticeRow(NamedTuple):
+    title: str
+    published: date
+    source: str
+    category: str
+    link: str
+    screening_status: str
+    review_reason: str | None
+    link_hash: bytes
+    first_run_id: int
+    last_run_id: int
 
 
 def read_results(path: Path, run_id: int) -> tuple[list[NoticeRow], list[NoticeRow]]:
@@ -159,7 +170,7 @@ def read_results(path: Path, run_id: int) -> tuple[list[NoticeRow], list[NoticeR
 
 
 def read_sheet(rows: Iterator[tuple], run_id: int, *, review: bool) -> list[NoticeRow]:
-    headers = (*RESULT_HEADERS, "模型失败原因") if review else RESULT_HEADERS
+    headers = (*HEADERS, "模型失败原因") if review else HEADERS
     if next(rows, None) != headers:
         raise ValueError("采集结果字段与入库字段不一致")
     notices = []
@@ -171,6 +182,8 @@ def read_sheet(rows: Iterator[tuple], run_id: int, *, review: bool) -> list[Noti
             published = published.date()
         reason = row[6] if review else None
         link_hash = sha256(link.encode("utf-8")).digest()
-        notices.append((title or "", published, source, category or "", link,
-                        ScreeningStatus(status).value, reason, link_hash, run_id, run_id))
+        notices.append(NoticeRow(
+            title or "", published, source, category or "", link,
+            ScreeningStatus(status).value, reason, link_hash, run_id, run_id,
+        ))
     return notices

@@ -24,6 +24,11 @@ class ProcuringPartyTest(unittest.TestCase):
         self.assertEqual(split_names("甲公司（东区、南区）；乙公司（分部，第二园区）"),
                          ("甲公司（东区、南区）", "乙公司（分部，第二园区）"))
 
+    def test_inline_fields_do_not_add_other_roles(self):
+        html = ("<p>招标人：甲公司（东区，原名：甲厂），代理机构：乙公司；"
+                "招标人：丙公司 供应商名称：丁公司；项目名称：戊项目</p>")
+        self.assertEqual(extract_names(heimao.SOURCE, html), ("甲公司（东区，原名：甲厂）", "丙公司"))
+
     def test_missing_explicit_name(self):
         html = "<p>采购人信息</p><p>地 址：某路</p><p>采购代理机构信息</p><p>名称：某代理</p>"
         self.assertEqual(extract_names(xindian.SOURCE, html), ())

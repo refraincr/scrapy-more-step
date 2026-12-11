@@ -5,17 +5,17 @@ import signal
 import sys
 from datetime import date, datetime, timedelta, timezone
 from functools import partial
+from inspect import signature
 from pathlib import Path
-from ssl import OP_LEGACY_SERVER_CONNECT, OP_NO_RENEGOTIATION, create_default_context
 from tempfile import TemporaryDirectory
 from threading import Event
 from types import FrameType
-from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
+from urllib.request import Request
 
 from pymysql import MySQLError
 
 import mysql_store
-from procuring_party import read_xindian_search
+from procuring_party import emall_opener, read_xindian_search
 from procurement_collector import heimao, intermediary, jiangxi_bidding, jiangxi_emall, xindian
 from procurement_collector.collection import CollectionSettings, CollectionStatus, run_collection
 from procurement_collector.keywords import trim_keywords
@@ -27,22 +27,11 @@ SOURCE_IDS = ("heimao", "xindian", "intermediary", "jiangxi_bidding", "jiangxi_e
 CHINA_TIME = timezone(timedelta(hours=8))
 
 
-class NoRedirect(HTTPRedirectHandler):
-    # The electronic marketplace transport applies only to its public list endpoint.
-    def redirect_request(self, req, fp, code, msg, headers, newurl) -> None:
-        return None
-
-
 def emall_source(start: date, end: date, max_pages: int) -> CollectionSource:
-    context = create_default_context()
-    # Allow the initial handshake with this legacy server and disable renegotiation.
-    context.options |= OP_LEGACY_SERVER_CONNECT | OP_NO_RENEGOTIATION
-    opener = build_opener(HTTPSHandler(context=context), NoRedirect())
-
     def send(request: Request) -> str:
         if request.full_url != jiangxi_emall.RESULTS_URL:
             raise ValueError("江西省政府采购电子卖场列表请求地址无效")
-        with opener.open(request, timeout=15) as response:
+        with emall_opener().open(request, timeout=15) as response:
             return response.read().decode(response.headers.get_content_charset() or "utf-8")
 
     return jiangxi_emall.source(start, end, max_pages, send=send)
@@ -99,6 +88,7 @@ def load_settings(output_directory: Path) -> CollectionSettings:
 def configured_sources(
     settings: CollectionSettings, stop: Event, xindian_links: dict[str, str],
 ) -> list[CollectionSource]:
+    intermediary_options = {"stop": stop} if "stop" in signature(intermediary.source).parameters else {}
     builders = {
         "heimao": lambda _start, _end, pages: CollectionSource(
             heimao.SOURCE, lambda: heimao.read_notices(heimao.fetch_html, pages),
@@ -106,7 +96,7 @@ def configured_sources(
         "xindian": lambda start, _end, pages: xindian.source(
             start, pages, send=partial(read_xindian_search, detail_links=xindian_links),
         ),
-        "intermediary": partial(intermediary.source, stop=stop),
+        "intermediary": partial(intermediary.source, **intermediary_options),
         "jiangxi_bidding": jiangxi_bidding.source,
         "jiangxi_emall": emall_source,
     }
@@ -125,9 +115,22 @@ def run(stop: Event) -> int:
         sources = configured_sources(settings, stop, xindian_links)
         run_id = mysql_store.start_run(settings, tuple(source.name for source in sources))
         print(f"采集批次 {run_id} · {settings.start_date} 至 {settings.end_date}")
+        # Older shared collectors expose source failures only through their report.
+        reported_failures: dict[str, None] = {}
+        source_names = {source.name for source in sources}
+
+        def report(message: str) -> None:
+            print(message)
+            source, _, text = str(message).partition(" · 未完成 · ")
+            if text and source in source_names:
+                reported_failures[source] = None
+
         try:
-            result = run_collection(settings, report=print, sources=sources, stop=stop)
-            review_count, detail_failure_count = mysql_store.finish_run(run_id, result, xindian_links=xindian_links)
+            result = run_collection(settings, report=report, sources=sources, stop=stop)
+            failed_sources = getattr(result, "failed_sources", tuple(reported_failures))
+            review_count, detail_failure_count = mysql_store.finish_run(
+                run_id, result, xindian_links=xindian_links, failed_sources=failed_sources,
+            )
         except Exception as error:
             try:
                 mysql_store.fail_run(run_id, str(error))

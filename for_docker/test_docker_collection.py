@@ -162,6 +162,7 @@ class DockerCollectionTest(unittest.TestCase):
         details = {
             self.heimao_link("a"): heimao_detail("<p>招标人：甲公司（东区）、乙公司</p><p>代理机构：某公司</p>"),
             self.heimao_link("failure"): URLError("fixture detail unavailable"),
+            self.heimao_link("missing"): heimao_detail("<p>供应商名称：某供应商</p>"),
             self.heimao_link("filtered"): heimao_detail("<p>采购人：网络科技公司</p>"),
             XINDIAN_PUBLIC: '<div class="ewb-info-main"><p>采购人名称：某医院</p><p>供应商：某供应商</p></div>',
             INTERMEDIARY_DETAIL: json.dumps({"code": "200", "data": {
@@ -172,23 +173,26 @@ class DockerCollectionTest(unittest.TestCase):
             }}),
             EMALL_DETAIL: json.dumps({"success": True, "result": {"content": "<p>采购单位名称：某小学</p>"}}),
         }
-        page = heimao_page(("a", "网络改造"), ("failure", "网络失败"), ("filtered", "普通采购"))
+        page = heimao_page(("a", "网络改造"), ("failure", "网络失败"), ("missing", "网络缺值"), ("filtered", "普通采购"))
         code, report, urls = self.batch(listings=page, details=details, model=True, all_sources=True)
         self.assertEqual(code, 0)
         self.assertIn("详情读取失败 1 条", report)
         self.assertCountEqual(urls, set(details) - {self.heimao_link("filtered")})
         self.assertEqual(self.query("SELECT status,collected_count,review_count FROM collection_runs"),
-                         (("complete", 5, 1),))
-        self.assertEqual(self.query(
-            "SELECT title,detail_url FROM notices WHERE JSON_CONTAINS(procuring_party_names,JSON_QUOTE(%s))",
-            ("乙公司",),
-        ), (("网络改造", self.heimao_link("a")),))
+                         (("complete", 6, 1),))
+        for name in ("甲公司（东区）", "乙公司"):
+            self.assertEqual(self.query(
+                "SELECT title,detail_url FROM notices WHERE JSON_CONTAINS(procuring_party_names,JSON_QUOTE(%s))",
+                (name,),
+            ), (("网络改造", self.heimao_link("a")),))
         names = dict(self.query("SELECT title,procuring_party_names FROM notices"))
         self.assertEqual({title: json.loads(value) for title, value in names.items() if value}, {
             "网络改造": ["甲公司（东区）", "乙公司"], "网络复核": ["某医院"], "网络中介": ["某市规划局"],
             "网络招标": ["某市住建局"], "网络竞价": ["某小学"],
         })
         self.assertIsNone(names["网络失败"])
+        self.assertIsNone(names["网络缺值"])
+        self.assertEqual(self.query("SELECT detail_failure_reason FROM notices WHERE title='网络缺值'"), ((None,),))
         ((reason,),) = self.query("SELECT detail_failure_reason FROM notices WHERE title='网络失败'")
         self.assertIn("fixture detail unavailable", reason)
         ((status, reason),) = self.query("SELECT screening_status,review_reason FROM notices WHERE detail_url=%s", (XINDIAN_DETAIL,))

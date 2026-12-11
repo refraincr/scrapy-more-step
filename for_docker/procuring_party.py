@@ -2,12 +2,13 @@
 
 import json
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import cache
 from http.client import HTTPException
 from ssl import OP_LEGACY_SERVER_CONNECT, OP_NO_RENEGOTIATION, create_default_context
 from urllib.parse import urlencode, urljoin, urlsplit
-from urllib.request import HTTPSHandler, OpenerDirector, Request, build_opener
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, OpenerDirector, Request, build_opener
 
 from bs4 import BeautifulSoup
 from bs4.element import Comment, NavigableString, PageElement, Tag
@@ -24,6 +25,11 @@ class Detail:
 
 ROLE = r"(?:联合采购人|联合招标人|采购人|采购单位|招标人|招标单位|采购方|竞价采购单位)"
 PROJECT_OWNER = r"(?:委托单位|项目业主)"
+OTHER_FIELDS = (
+    r"(?:采购|招标)?代理(?:机构|单位)|(?:成交|中标)?供应商|(?:中标|成交)单位|"
+    r"公告发布(?:平台|单位)|采购项目|招标项目|项目|联系人|联系电话|联系地址|地址"
+)
+FIELD_START = re.compile(rf"\s*(?:{ROLE}|{PROJECT_OWNER}|{OTHER_FIELDS})(?:全称|名称|信息)?\s*[:：]")
 NUMBERING = r"^(?:[（(]?[一二三四五六七八九十\d]+[）)、．.]\s*)+"
 BLOCKS = {"br", "dd", "div", "dt", "li", "p", "section", "td", "th", "tr"}
 IGNORE = "head, script, style, noscript, template, iframe, nav, header, footer, form, h1, h2, [hidden]"
@@ -34,19 +40,33 @@ COMMISSIONED_PURCHASE = re.compile(
 )
 
 
-def split_names(value: str) -> tuple[str, ...]:
-    """Split listed names while retaining punctuation within parenthesized text."""
-    names = []
-    start = 0
+def delimiters(value: str, separators: str) -> Iterator[int]:
     depth = 0
     for index, char in enumerate(value):
         if char in "(（":
             depth += 1
         elif char in ")）" and depth:
             depth -= 1
-        elif char in "、，,；;。" and depth == 0:
-            names.append(value[start:index])
+        elif char in separators and depth == 0:
+            yield index
+
+
+def split_fields(line: str) -> Iterator[str]:
+    start = 0
+    for index in delimiters(line, "、，,；;。 \t\u3000"):
+        if FIELD_START.match(line, index + 1):
+            yield line[start:index].strip()
             start = index + 1
+    yield line[start:].strip()
+
+
+def split_names(value: str) -> tuple[str, ...]:
+    """Split listed names while retaining punctuation within parenthesized text."""
+    names = []
+    start = 0
+    for index in delimiters(value, "、，,；;。"):
+        names.append(value[start:index])
+        start = index + 1
     names.append(value[start:])
     return tuple(dict.fromkeys(
         name for part in names
@@ -82,7 +102,7 @@ def extract_names(source: str, html: str, *, require_body: bool = False) -> tupl
     names: list[str] = []
     pending = False
     in_role_section = False
-    for line in lines:
+    for line in (field for paragraph in lines for field in split_fields(paragraph) if field):
         match = role.fullmatch(line)
         if section.fullmatch(line):
             in_role_section, pending = True, False
@@ -152,18 +172,23 @@ def request_for(source: str, link: str) -> Request:
     return Request(url, headers={**headers, "Referer": link, "Accept": "application/json"})
 
 
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(
+        self, req: Request, fp: object, code: int, msg: str, headers: object, newurl: str,
+    ) -> None:
+        return None
+
+
 @cache
-def emall_detail_opener() -> OpenerDirector:
+def emall_opener() -> OpenerDirector:
     context = create_default_context()
     context.options |= OP_LEGACY_SERVER_CONNECT | OP_NO_RENEGOTIATION
-    return build_opener(HTTPSHandler(context=context))
+    return build_opener(HTTPSHandler(context=context), NoRedirect())
 
 
 def fetch_detail(source: str, request: Request) -> str:
     if source == jiangxi_emall.SOURCE:
-        with emall_detail_opener().open(request, timeout=15) as response:
-            if urlsplit(response.geturl()).hostname != urlsplit(jiangxi_emall.ORIGIN).hostname:
-                raise SiteError("竞价公告详情跳转到其他站点")
+        with emall_opener().open(request, timeout=15) as response:
             body: bytes = response.read()
             return body.decode(response.headers.get_content_charset() or "utf-8")
 
@@ -219,5 +244,5 @@ def read_detail(source: str, link: str) -> Detail:
     try:
         request = request_for(source, link)
         return Detail(detail_names(source, fetch_detail(source, request)))
-    except (SiteError, OSError, HTTPException, ValueError, KeyError, TypeError) as error:
+    except (SiteError, OSError, HTTPException, ValueError, LookupError, TypeError) as error:
         return Detail(failure=f"{type(error).__name__} · {error}"[:2000])
