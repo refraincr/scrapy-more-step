@@ -32,3 +32,10 @@ class ProcuringPartyTest(unittest.TestCase):
     def test_missing_explicit_name(self):
         html = "<p>采购人信息</p><p>地 址：某路</p><p>采购代理机构信息</p><p>名称：某代理</p>"
         self.assertEqual(extract_names(xindian.SOURCE, html), ())
+
+    def test_supplier_section_does_not_supply_a_missing_purchaser_name(self):
+        for purchaser in ("<p>采购人信息</p>", "<p>采购人名称：</p>"):
+            for supplier in ("中标供应商信息", "成交供应商信息：", "中标单位信息"):
+                with self.subTest(purchaser=purchaser, supplier=supplier):
+                    html = f"{purchaser}<p>2. {supplier}</p><p>名称：某供应商</p>"
+                    self.assertEqual(extract_names(xindian.SOURCE, html), ())

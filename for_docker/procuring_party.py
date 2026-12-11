@@ -25,8 +25,9 @@ class Detail:
 
 ROLE = r"(?:联合采购人|联合招标人|采购人|采购单位|招标人|招标单位|采购方|竞价采购单位)"
 PROJECT_OWNER = r"(?:委托单位|项目业主)"
+OTHER_PARTIES = r"(?:采购|招标)?代理(?:机构|单位)|(?:成交|中标)?供应商|(?:中标|成交)单位"
 OTHER_FIELDS = (
-    r"(?:采购|招标)?代理(?:机构|单位)|(?:成交|中标)?供应商|(?:中标|成交)单位|"
+    rf"{OTHER_PARTIES}|"
     r"公告发布(?:平台|单位)|采购项目|招标项目|项目|联系人|联系电话|联系地址|地址"
 )
 FIELD_START = re.compile(rf"\s*(?:{ROLE}|{PROJECT_OWNER}|{OTHER_FIELDS})(?:全称|名称|信息)?\s*[:：]")
@@ -98,7 +99,8 @@ def extract_names(source: str, html: str, *, require_body: bool = False) -> tupl
     role = re.compile(rf"^{roles}(?:[（(][甲乙丙丁0-9]+[）)])?(?:全称|名称|信息)?\s*(?:[:：]\s*(.*))?$")
     section = re.compile(rf"^{roles}信息\s*[:：]?$")
     name_field = re.compile(r"^名\s*称\s*[:：]\s*(.*)$")
-    other_field = re.compile(r"^(?:采购|招标)?代理机构|^供应商|^.{1,16}[:：]")
+    other_section = re.compile(rf"^(?:{OTHER_PARTIES})(?:全称|名称|信息)?\s*(?:[:：]|$)|^项目联系")
+    other_field = re.compile(r"^.{1,16}[:：]")
     names: list[str] = []
     pending = False
     in_role_section = False
@@ -110,6 +112,8 @@ def extract_names(source: str, html: str, *, require_body: bool = False) -> tupl
             value = match[1]
             names.extend(split_names(value or ""))
             pending, in_role_section = not value, False
+        elif other_section.match(line):
+            pending, in_role_section = False, False
         elif in_role_section and (field := name_field.fullmatch(line)):
             names.extend(split_names(field[1]))
             pending, in_role_section = not field[1], False
@@ -118,8 +122,6 @@ def extract_names(source: str, html: str, *, require_body: bool = False) -> tupl
             pending = False
         else:
             pending = False
-            if re.match(r"^(?:采购|招标)?代理机构|^供应商|^项目联系", line):
-                in_role_section = False
             if source in (heimao.SOURCE, xindian.SOURCE, jiangxi_bidding.SOURCE):
                 names.extend(name for match in COMMISSIONED_PURCHASE.finditer(line) for name in split_names(match[1]))
     return tuple(dict.fromkeys(names))
