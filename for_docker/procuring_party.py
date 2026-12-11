@@ -31,7 +31,7 @@ OTHER_PARTIES = (
 OTHER_SECTION = re.compile(rf"^(?:{OTHER_PARTIES}|项目联系)")
 OTHER_FIELDS = (
     rf"{OTHER_PARTIES}|"
-    r"公告发布(?:平台|单位)|采购项目|招标项目|项目|联系人|联系电话|联系地址|地址"
+    r"公告发布(?:平台|单位)|采购项目|招标项目|项目|联系人|联系电话|联系\s*方式|联系地址|地址"
 )
 FIELD_START = re.compile(rf"\s*(?:{ROLE}|{PROJECT_OWNER}|{OTHER_FIELDS})(?:全称|名称|信息)?\s*[:：]")
 NUMBERING = r"^(?:[（(]?[一二三四五六七八九十\d]+[）)、．.]\s*)+"
@@ -65,10 +65,10 @@ def split_fields(line: str) -> Iterator[str]:
 
 
 def split_names(value: str) -> tuple[str, ...]:
-    """Split listed names while retaining punctuation within parenthesized text."""
+    """Split explicit lists while retaining commas and parenthesized text."""
     names = []
     start = 0
-    for index in delimiters(value, "、，,；;。"):
+    for index in delimiters(value, "、；;"):
         names.append(value[start:index])
         start = index + 1
     names.append(value[start:])
