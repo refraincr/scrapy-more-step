@@ -307,6 +307,76 @@ class JiangxiProcurementTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "win32" and browser_executable().is_file(), "需要 Windows 和 Chrome for Testing")
 class JiangxiProcurementBrowserTests(unittest.TestCase):
+    def test_jump_waits_for_new_rows_and_next_page_uses_the_confirmed_page(self) -> None:
+        html = """<!doctype html><meta charset="utf-8"><title>江西公告跳页验收</title>
+<input placeholder="请选择区划" value="景德镇市">
+<input class="el-range-input" placeholder="开始日期" value="2026-12-01 00:00:00">
+<input class="el-range-input" placeholder="结束日期" value="2026-12-09 23:59:59">
+<button class="megaloscope" onclick="cutoff.textContent = '2026-12-09'; paint('首页新到公告')">搜索</button>
+<div class="conditionwrap_list"><span>共为您找到</span> <span>5880</span>
+    <span>条内容，查询日期到</span> <span id="cutoff">2026-12-08</span></div>
+<ul class="contentListUl" id="results"></ul>
+<div class="el-pagination">
+  <ul class="el-pager"><li class="number active" id="active">1</li><li class="number">588</li></ul>
+  <button class="btn-next" id="nextPage" onclick="paginate(588)">下一页</button>
+  <span class="el-pagination__jump">前往
+    <span class="el-pagination__editor"><input type="number" min="1" max="588" value="1"
+        onchange="paginate(Number(this.value))"></span>页
+  </span>
+</div>
+<script>
+function paint(title) {
+    results.innerHTML = '<li><a href="/maincms-web/articleJx?id=deadbeef">' + title +
+        '</a> <span>2026-12-09 12:00:00</span></li>';
+}
+function paginate(page) {
+    active.textContent = page;
+    nextPage.disabled = page === 588;
+    setTimeout(() => paint('第' + page + '页首条公告'), 1000);
+}
+paint('查询前公告');
+</script>"""
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(html.encode("utf-8"))
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        stop = Event()
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            origin = f"http://127.0.0.1:{server.server_port}"
+            try:
+                with open_reader(f"{origin}/maincms-web/fullSearchingJx", stop=stop) as request:
+                    def read(command: str) -> ReaderReply:
+                        deadline = monotonic() + 12
+                        reply: ReaderReply = {}
+                        while monotonic() < deadline:
+                            reply = request(command)
+                            if "waiting" not in reply:
+                                return reply
+                            stop.wait(0.15)
+                        self.fail(f"{command} 超时：{reply}")
+
+                    read("search 2026-12-01 2026-12-09")
+                    self.assertEqual(read("read 1")["rows"][0]["title"], "首页新到公告")
+                    read("jump 587")
+                    self.assertIn("waiting", request("read 587"))
+                    self.assertEqual(read("read 587")["rows"][0]["title"], "第587页首条公告")
+                    read("next 588")
+                    last = read("read 588")
+                    self.assertEqual(last["rows"][0]["title"], "第588页首条公告")
+                    self.assertTrue(last["last"])
+            finally:
+                server.shutdown()
+                thread.join()
+
     def test_confirms_result_date_and_detail_title_in_the_visible_browser(self) -> None:
         search = f"""<!doctype html><meta charset="utf-8"><title>江西公告验收页面</title>
 <input placeholder="请选择区划" value="景德镇市">

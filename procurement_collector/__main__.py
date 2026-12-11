@@ -149,6 +149,10 @@ class CollectorWindow(ttk.Frame):
 
         buttons = ttk.Frame(parent, style=parent.cget("style"))
         buttons.pack(fill="x")
+        self.resume_button = ttk.Button(
+            buttons, text="江西站补采", command=self._resume_dialog, state="disabled",
+        )
+        self.resume_button.pack(side="left", padx=(0, 8))
         self.open_button = ttk.Button(buttons, text="打开初筛", command=self._open_result, state="disabled")
         self.open_button.pack(side="left")
         self.exclude_button = ttk.Button(buttons, text="智能排除", command=self._start_exclusion, state="disabled")
@@ -203,6 +207,7 @@ class CollectorWindow(ttk.Frame):
         self.output_button.configure(state="normal" if idle else "disabled")
         self.batch_selector.configure(state="readonly" if idle and self.batches else "disabled")
         self.round_selector.configure(state="readonly" if idle and self.rounds else "disabled")
+        self.resume_button.configure(state="normal" if has_initial and idle else "disabled")
         self.open_button.configure(state="normal" if has_initial else "disabled")
         self.exclude_button.configure(state="normal" if has_initial and idle else "disabled")
         round_state = "normal" if self.exclusion_result is not None else "disabled"
@@ -366,18 +371,101 @@ class CollectorWindow(ttk.Frame):
             return
 
         stop = Event()
+        builders = _source_builders(stop=stop, report=self.events.put)
+        sources = [builders[name](start, end, limit) for name, limit in page_limits.items()]
+        self._begin_collection(settings, sources, stop)
+
+    def _resume_dialog(self) -> None:
+        target = self.result
+        if target is None or self.stop is not None:
+            return
+        try:
+            start = date.fromisoformat(self.start_date.get().strip())
+            end = date.fromisoformat(self.end_date.get().strip())
+            if start > end:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("补采设置", "请输入有效的发布日期范围（YYYY-MM-DD）。", parent=self)
+            return
+        keywords = self._load_keywords()
+        if keywords is None:
+            return
+
+        window = tk.Toplevel(self)
+        window.title("江西省政府采购网补采")
+        window.transient(self.winfo_toplevel())
+        panel = ttk.Frame(window, padding=16)
+        panel.pack(fill="both", expand=True)
+        panel.columnconfigure(0, weight=1)
+        panel.rowconfigure(1, weight=1)
+        panel.rowconfigure(2, weight=0)
+        details = ttk.Frame(panel)
+        details.grid(row=1, column=0, sticky="nsew")
+        details.rowconfigure(0, weight=1)
+        details.columnconfigure(0, weight=1)
+        confirmation = tk.Text(details, width=65, height=8, wrap="word")
+        confirmation.grid(row=0, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(details, command=confirmation.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        confirmation.configure(yscrollcommand=scroll.set)
+        included = "、".join(keywords.included) or "无"
+        excluded = "、".join(keywords.excluded_phrases) or "无"
+        confirmation.insert("1.0", (
+            f"初筛工作簿：{target}\n发布日期范围：{start} 至 {end}\n"
+            f"纳入关键词：{included}\n排除短语：{excluded}"
+        ))
+        confirmation.configure(state="disabled")
+        fields = ttk.Frame(panel)
+        fields.grid(row=2, column=0, sticky="w", pady=(10, 0))
+        first = ttk.Spinbox(fields, from_=1, to=float("inf"), width=8)
+        limit = ttk.Spinbox(fields, from_=1, to=float("inf"), width=8)
+        for label, field in (("起始页", first), ("最多页数", limit)):
+            ttk.Label(fields, text=label).pack(side="left", padx=(0, 6))
+            field.pack(side="left", padx=(0, 12))
+        first.set("1")
+        limit.set(self.source_options[jiangxi_procurement.SOURCE][1].get())
+
+        def begin() -> None:
+            try:
+                start_page = int(first.get())
+                max_pages = int(limit.get())
+                if min(start_page, max_pages) < 1:
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror("补采设置", "起始页和最多页数必须是正整数。", parent=window)
+                return
+            settings = CollectionSettings(
+                start, end, max_pages, target.parent,
+                keywords=keywords.included, excluded_phrases=keywords.excluded_phrases,
+            )
+            stop = Event()
+            source = jiangxi_procurement.source(start, end, max_pages, start_page=start_page, stop=stop, report=self.events.put)
+            window.destroy()
+            self._begin_collection(settings, [source], stop, target)
+
+        actions = ttk.Frame(panel)
+        actions.grid(row=3, column=0, sticky="e", pady=(10, 0))
+        ttk.Button(actions, text="开始补采", command=begin).pack(side="left", padx=(0, 8))
+        ttk.Button(actions, text="取消", command=window.destroy).pack(side="left")
+        window.bind("<Escape>", lambda _event: window.destroy())
+        window.wait_visibility()
+        window.grab_set()
+        first.focus_set()
+
+    def _begin_collection(
+        self, settings: CollectionSettings, sources: list[CollectionSource], stop: Event,
+        target: Path | None = None,
+    ) -> None:
         self.stop = stop
-        self.operation = "采集"
+        self.operation = "采集" if target is None else "补采"
         self.start_button.configure(state="disabled")
-        self.stop_button.configure(state="normal")
+        self.stop_button.configure(text=f"中断{self.operation}", state="normal")
         self._refresh_result_buttons()
-        self.status.set("采集中")
+        self.status.set(f"{self.operation}中")
         self.log.configure(state="normal")
         self.log.delete("1.0", "end")
         self.log.configure(state="disabled")
-        builders = _source_builders(stop=stop, report=self.events.put)
-        sources = [builders[name](start, end, limit) for name, limit in page_limits.items()]
-        Thread(target=self._collect, args=(settings, sources, stop), daemon=True).start()
+        Thread(target=self._collect, args=(settings, sources, stop, target), daemon=True).start()
         self.after(100, self._poll)
 
     def _interrupt(self) -> None:
@@ -387,10 +475,13 @@ class CollectorWindow(ttk.Frame):
             self.status.set("中断中")
             self._log("已请求中断，正在保存已取得的结果。")
 
-    def _collect(self, settings: CollectionSettings, sources: list[CollectionSource], stop: Event) -> None:
+    def _collect(
+        self, settings: CollectionSettings, sources: list[CollectionSource], stop: Event,
+        target: Path | None = None,
+    ) -> None:
         try:
             self.events.put(run_collection(settings, report=self.events.put, sources=sources, stop=stop,
-                                           initial_only=True))
+                                           initial_only=True, initial_workbook=target))
         except Exception as error:
             self.events.put(error)
 

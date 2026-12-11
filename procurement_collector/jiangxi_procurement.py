@@ -27,11 +27,15 @@ def is_intent_title(title: str) -> bool:
 
 def source(
     start: date, end: date, max_pages: int, *,
+    start_page: int = 1,
     stop: Event | None = None, report: Callable[[str], None] = print, open_search: OpenSearch | None = None,
 ) -> CollectionSource:
     """Read project names for intents and resolve links for matching list titles."""
     stop = stop if stop is not None else Event()
-    reader = partial(_read_notices, start, end, max_pages, stop, report, open_search or partial(open_reader, stop=stop))
+    if start_page < 1:
+        raise ValueError("起始页必须是正整数")
+    reader = partial(_read_notices, start, end, start_page, max_pages, stop, report,
+                     open_search or partial(open_reader, stop=stop))
     return CollectionSource(SOURCE, partial(reader, None), reader)
 
 
@@ -122,16 +126,25 @@ def _wait_for_action(request: Request, command: str, task: str, stop: Event, rep
 
 
 def _read_notices(
-    start: date, end: date, max_pages: int, stop: Event, report: Callable[[str], None],
+    start: date, end: date, start_page: int, max_pages: int, stop: Event, report: Callable[[str], None],
     open_search: OpenSearch, matches_title: MatchesTitle | None,
 ) -> Generator[SourceEvent, None, None]:
-    yield PageProgress(REGION, 1, max_pages)
+    yield PageProgress(REGION, start_page, max_pages)
     if stop.is_set():
         return
     seen_batches: set[tuple[str, ...]] = set()
     with open_search(ENTRY) as request:
         _wait_for_action(request, f"search {start.isoformat()} {end.isoformat()}", "等待设置查询", stop, report)
-        for number in range(1, max_pages + 1):
+        if start_page > 1:
+            first = _wait(request, "read 1", lambda reply: "rows" in reply, "等待查询结果刷新", stop, report)
+            if first is None:
+                return
+            if first.get("last"):
+                raise SiteError(f"查询结果没有第 {start_page} 页。")
+            seen_batches.add(tuple(row["identity"] for row in first["rows"]))
+            _wait_for_action(request, f"jump {start_page}", f"等待跳转到第 {start_page} 页", stop, report)
+        final_page = start_page + max_pages - 1
+        for number in range(start_page, final_page + 1):
             page = _wait(request, f"read {number}", lambda reply: "rows" in reply,
                          f"等待景德镇市公告第 {number} 页", stop, report)
             if page is None:
@@ -181,7 +194,7 @@ def _read_notices(
             if stop.is_set() or not list_available:
                 return
             yield PageProgress(REGION, number, max_pages, finished=True)
-            if page.get("last") or number == max_pages:
+            if page.get("last") or number == final_page:
                 return
             yield PageProgress(REGION, number + 1, max_pages)
             _wait_for_action(request, f"next {number + 1}", "等待打开下一页", stop, report)

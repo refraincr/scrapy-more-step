@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 from time import monotonic, sleep
+from tkinter import ttk
 from unittest import TestCase, skipUnless
 from unittest.mock import Mock, patch
 
@@ -62,6 +63,103 @@ class InitialResultsTest(TestCase):
 
 @skipUnless(sys.platform == "win32", "Windows Tk desktop")
 class DesktopInitialResultsTest(TestCase):
+    def test_resume_merges_the_selected_batch_from_a_high_page(self) -> None:
+        start = date(2026, 12, 1)
+        next_link = INTENT_LINK.replace("836661f4", "cdc055c3")
+        other_link = INTENT_LINK.replace("836661f4", "deadbeef")
+
+        def row(title: str, url: str = "", identity: str = "") -> ReaderRow:
+            return {"title": title, "url": url, "day": DAY.isoformat(), "category": "采购公告",
+                    "identity": identity or title, "error": ""}
+
+        @contextmanager
+        def open_search(_url: str, *, stop: Event) -> Iterator[Request]:
+            replies: dict[str, ReaderReply] = {
+                f"search {start.isoformat()} {DAY.isoformat()}": {},
+                "read 1": {"rows": [row("首页新到机房公告", other_link)], "last": False},
+                "jump 587": {},
+                "read 587": {"rows": [
+                    row("机房旧公告改名", next_link), row(INTENT, INTENT_LINK),
+                    row("排除机房家具公告", other_link), row("机房缺链接", identity="缺链接一"),
+                ], "last": False},
+                "open 2": {},
+                "detail projects": {"projects": ["机房监控改造"]},
+                "open 4": {},
+                "detail": {"url": ""},
+                "return": {},
+                "next 588": {},
+                "read 588": {"rows": [
+                    row("机房同轮重复", INTENT_LINK), row("机房缺链接", identity="缺链接二"), row("机房新公告", other_link),
+                ], "last": False},
+                "open 1": {},
+            }
+            yield replies.__getitem__
+
+        with (
+            TemporaryDirectory() as directory,
+            patch("procurement_collector.__main__.load_saved_model", return_value=None),
+            patch("procurement_collector.jiangxi_procurement.open_reader", open_search),
+        ):
+            path = Path(directory)
+            settings = CollectionSettings(start, DAY, 1, path, keywords=("机房",))
+            old = Notice("原有机房公告", DAY, "采购公告", next_link)
+            foreign = Notice("另一站同链接的机房公告", DAY, "采购公告", other_link)
+            original = run_collection(settings, report=lambda _: None, initial_only=True, sources=[
+                CollectionSource(jiangxi_procurement.SOURCE, lambda: (notice for notice in (old,))),
+                CollectionSource("另一公告来源", lambda: (notice for notice in (foreign,))),
+            ])
+            other_batch = run_collection(settings, report=lambda _: None, initial_only=True, sources=[])
+            other_contents = other_batch.workbook.read_bytes()
+            root = tk.Tk()
+            try:
+                window = CollectorWindow(root)
+                window.keywords_path = path / "keywords.json"
+                window.keywords_path.write_text(
+                    json.dumps({"included": ["机房"], "excluded_phrases": ["机房家具"]}), encoding="utf-8")
+                window.output_directory.set(directory)
+                window.start_date.set(start.isoformat())
+                window.end_date.set(DAY.isoformat())
+                batch = list(window.batches).index(original.batch_id or "")
+                window.batch_selector.current(batch)
+                window.batch_selector.event_generate("<<ComboboxSelected>>")
+                window.resume_button.invoke()
+                (dialog,) = [child for child in window.winfo_children() if isinstance(child, tk.Toplevel)]
+
+                def controls(parent: tk.Misc) -> Iterator[tk.Misc]:
+                    for child in parent.winfo_children():
+                        yield child
+                        yield from controls(child)
+
+                widgets = tuple(controls(dialog))
+                confirmation = "\n".join(widget.get("1.0", "end") for widget in widgets if isinstance(widget, tk.Text))
+                for text in (original.workbook.name, start.isoformat(), DAY.isoformat(), "机房", "机房家具"):
+                    self.assertIn(text, confirmation)
+                first, limit = [widget for widget in widgets if isinstance(widget, ttk.Spinbox)]
+                first.set("587")
+                limit.set("2")
+                (confirm,) = [widget for widget in widgets
+                              if isinstance(widget, ttk.Button) and widget.cget("text") == "开始补采"]
+                confirm.invoke()
+                deadline = monotonic() + 5
+                while window.start_button.instate(["disabled"]) and monotonic() < deadline:
+                    root.update()
+                    sleep(0.01)
+                log = window.log.get("1.0", "end")
+                self.assertEqual(window.status.get(), "完成", log)
+                self.assertIn("追加 4 条", log)
+                self.assertEqual(set(path.glob("*.xlsx")), {original.workbook, other_batch.workbook})
+                self.assertEqual(other_batch.workbook.read_bytes(), other_contents)
+                with closing(load_workbook(original.workbook)) as workbook:
+                    rows = list(workbook["初筛结果"].values)
+                self.assertEqual([record[0] for record in rows[1:]], [
+                    old.title, foreign.title, INTENT, "机房缺链接", "机房缺链接", "机房新公告",
+                ])
+                self.assertEqual(rows[2][2], "另一公告来源")
+                self.assertEqual(rows[3][4], INTENT_LINK)
+                self.assertEqual([record[4] for record in rows[4:6]], [None, None])
+            finally:
+                root.destroy()
+
     def test_start_and_open_the_latest_complete_partial_and_interrupted_batches(self) -> None:
         ready_to_stop = Event()
         release_source = Event()

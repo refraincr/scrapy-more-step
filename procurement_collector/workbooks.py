@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from enum import StrEnum
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from openpyxl import load_workbook
@@ -49,23 +50,61 @@ class ScreenedNotice:
 
 
 def read_initial_notices(path: Path) -> list[SourcedNotice]:
-    records: list[SourcedNotice] = []
     with closing(load_workbook(path, read_only=True)) as workbook:
         if "初筛结果" not in workbook.sheetnames:
             raise ValueError("初筛文件缺少「初筛结果」工作表。")
-        rows = iter(workbook["初筛结果"].values)
-        if next(rows, None) != HEADERS:
-            raise ValueError("初筛文件的表头有误。")
-        for number, (title, published, source, category, link, status) in enumerate(rows, start=2):
-            if not (
-                isinstance(title, str) and isinstance(published, date) and isinstance(source, str)
-                and (category is None or isinstance(category, str))
-                and (link is None or isinstance(link, str))
-                and status == ScreeningStatus.KEYWORD_ONLY
-            ):
-                raise ValueError(f"初筛文件第 {number} 行的公告字段有误。")
-            records.append(SourcedNotice(source, Notice(title, published, category or "", link or "")))
+        return _initial_notices(workbook["初筛结果"].values)
+
+
+def _initial_notices(values: Iterable[tuple[object, ...]]) -> list[SourcedNotice]:
+    records: list[SourcedNotice] = []
+    rows = iter(values)
+    if next(rows, None) != HEADERS:
+        raise ValueError("初筛文件的表头有误。")
+    for number, (title, published, source, category, link, status) in enumerate(rows, start=2):
+        if not (
+            isinstance(title, str) and isinstance(published, date) and isinstance(source, str)
+            and (category is None or isinstance(category, str))
+            and (link is None or isinstance(link, str))
+            and status == ScreeningStatus.KEYWORD_ONLY
+        ):
+            raise ValueError(f"初筛文件第 {number} 行的公告字段有误。")
+        records.append(SourcedNotice(source, Notice(title, published, category or "", link or "")))
     return records
+
+
+def append_initial_notices(path: Path, records: Iterable[SourcedNotice]) -> int:
+    """Keep the selected initial sheet and save any new rows together."""
+    original = path.stat()
+    with closing(load_workbook(path)) as workbook:
+        if "初筛结果" not in workbook.sheetnames:
+            raise ValueError("初筛文件缺少「初筛结果」工作表。")
+        sheet = workbook["初筛结果"]
+        existing = _initial_notices(sheet.values)
+        seen = {(record.source, record.notice.link) for record in existing if record.notice.link}
+        added = 0
+        for record in records:
+            link = record.notice.link
+            key = (record.source, link)
+            if link:
+                if key in seen:
+                    continue
+                seen.add(key)
+            _append_notice_row(sheet, ScreenedNotice(record, ScreeningStatus.KEYWORD_ONLY))
+            added += 1
+        if added:
+            sheet.auto_filter.ref = sheet.dimensions
+            workbook.iso_dates = True
+            with TemporaryDirectory(dir=path.parent) as directory:
+                draft = Path(directory) / path.name
+                workbook.save(draft)
+                current = path.stat()
+                if (current.st_ino, current.st_size, current.st_mtime_ns) != (
+                    original.st_ino, original.st_size, original.st_mtime_ns
+                ):
+                    raise OSError("初筛文件在补采保存期间已被修改，请重新补采。")
+                draft.replace(path)
+        return added
 
 
 def write_notice_sheet(
@@ -87,18 +126,23 @@ def write_notice_sheet(
         sheet.column_dimensions[column].width = width
 
     for row in rows:
-        notice = row.record.notice
-        values = (notice.title, notice.published, row.record.source, notice.category, notice.link, row.status.value)
-        sheet.append((*values, row.reason) if reason_header is not None else values)
-        for cell in sheet[sheet.max_row]:
-            if isinstance(cell.value, str):
-                cell.data_type = "s"
-            cell.font = Font(name="Microsoft YaHei", size=10)
-        sheet.cell(sheet.max_row, 2).number_format = "yyyy-mm-dd"
-        if notice.link:
-            link_cell = sheet.cell(sheet.max_row, 5)
-            link_cell.hyperlink = notice.link
-            link_cell.font = Font(name="Microsoft YaHei", size=10, color="1260A1", underline="single")
+        _append_notice_row(sheet, row, include_reason=reason_header is not None)
 
     sheet.freeze_panes = "A2"
     sheet.auto_filter.ref = sheet.dimensions
+
+
+def _append_notice_row(sheet: Worksheet, row: ScreenedNotice, *, include_reason: bool = False) -> None:
+    notice = row.record.notice
+    values = (notice.title, notice.published, row.record.source, notice.category, notice.link, row.status.value)
+    sheet.append((*values, row.reason) if include_reason else values)
+    number = sheet.max_row
+    for cell in sheet[number]:
+        if isinstance(cell.value, str):
+            cell.data_type = "s"
+        cell.font = Font(name="Microsoft YaHei", size=10)
+    sheet.cell(number, 2).number_format = "yyyy-mm-dd"
+    if notice.link:
+        link_cell = sheet.cell(number, 5)
+        link_cell.hyperlink = notice.link
+        link_cell.font = Font(name="Microsoft YaHei", size=10, color="1260A1", underline="single")

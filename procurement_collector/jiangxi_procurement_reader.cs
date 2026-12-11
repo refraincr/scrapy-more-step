@@ -129,6 +129,7 @@ internal sealed partial class SunshineReader
             switch (command[0])
             {
                 case "read": return ReadPage(window, nodes, number, result);
+                case "jump": return Jump(nodes, number, result);
                 case "next": return Advance(nodes, number, result);
                 case "open": return OpenDetail(window, nodes, number, result);
                 default: return new { error = "收到无效的江西省政府采购网读取命令。" };
@@ -343,6 +344,44 @@ internal sealed partial class SunshineReader
         private bool MatchesLoaded(AutomationElement[] nodes, Result result)
         {
             return FormMatches(nodes) && result != null && loaded != null && loaded.Page == result.Page && result.SameResult(loaded);
+        }
+
+        private object Jump(AutomationElement[] nodes, int number, Result result)
+        {
+            if (expectedPage != 1 || number <= 1)
+                return new { error = "仅可在确认查询首页后跳到指定起始页。" };
+            if (!MatchesLoaded(nodes, result))
+                return Wait("等待确认查询首页");
+
+            // Element UI always includes the final page in the numbered pager.
+            var pager = ByClass(nodes, "el-pager");
+            var final = pager == null ? null : Descendants(pager).LastOrDefault(item => HasClass(item, "number"));
+            int last;
+            if (final != null && int.TryParse(Name(final), out last) && number > last)
+                return new { error = "当前查询只有 " + last + " 页，无法跳到第 " + number + " 页。" };
+
+            // Chrome may omit the presentational wrapper classes from its accessibility tree.
+            var label = Array.FindIndex(nodes, item => item.Cached.ControlType == ControlType.Text && Name(item) == "前往");
+            var field = label < 0 ? null : nodes.Skip(label + 1)
+                .TakeWhile(item => item.Cached.ControlType != ControlType.Text || Name(item) != "页")
+                .FirstOrDefault(item => item.Cached.ControlType == ControlType.Spinner
+                    || (item.Cached.ControlType == ControlType.Edit && HasClass(item, "el-input__inner")));
+            if (field == null)
+                return Wait("未找到分页的「前往」输入框");
+            object pattern;
+            if (!field.TryGetCurrentPattern(ValuePattern.Pattern, out pattern)
+                || ((ValuePattern)pattern).Current.IsReadOnly)
+                return new { error = "无法输入要前往的页码。" };
+
+            var focusAfterEntry = ByClass(nodes, "megaloscope");
+            if (focusAfterEntry == null)
+                return Wait("未找到用于确认跳页输入的搜索控件");
+            field.SetFocus();
+            ((ValuePattern)pattern).SetValue(number.ToString(CultureInfo.InvariantCulture));
+            // Leaving the input commits Element UI's change event without invoking the search button.
+            focusAfterEntry.SetFocus();
+            expectedPage = number;
+            return new { };
         }
 
         private object Advance(AutomationElement[] nodes, int number, Result result)

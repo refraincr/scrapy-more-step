@@ -16,7 +16,7 @@ from .model import ModelError, ModelSettings, SendModelRequest, refine_title, se
 from .sources import CollectionSource, MatchesTitle, Notice, PageProgress, SiteError
 from .workbooks import (
     COLLECTION_FILENAME_PREFIX, INITIAL_WORKBOOK_SUFFIX, ScreenedNotice, ScreeningStatus, SourcedNotice,
-    new_workbook_id, write_notice_sheet,
+    append_initial_notices, new_workbook_id, write_notice_sheet,
 )
 
 
@@ -121,11 +121,15 @@ def run_collection(
     sources: Iterable[CollectionSource] | None = None,
     stop: Event | None = None,
     initial_only: bool = False,
+    initial_workbook: Path | None = None,
 ) -> CollectionResult:
     """Collect notices. Desktop runs save keyword matches as an initial batch."""
-    model = None if initial_only else settings.model
-    batch_id = new_workbook_id(datetime.now()) if initial_only else None
-    settings.output_directory.mkdir(parents=True, exist_ok=True)
+    model = None if initial_only or initial_workbook is not None else settings.model
+    if initial_workbook is None:
+        batch_id = new_workbook_id(datetime.now()) if initial_only else None
+        settings.output_directory.mkdir(parents=True, exist_ok=True)
+    else:
+        batch_id = initial_workbook.name.removeprefix(COLLECTION_FILENAME_PREFIX).removesuffix(INITIAL_WORKBOOK_SUFFIX)
     configured_keywords = default_keywords() if settings.keywords is None else trim_keywords(settings.keywords)
     keywords = tuple(word.casefold() for word in configured_keywords)
     excluded_phrases = tuple(phrase.casefold() for phrase in trim_keywords(settings.excluded_phrases))
@@ -168,7 +172,15 @@ def run_collection(
         if progress.failed:
             collection_status = CollectionStatus.PARTIAL
     status = ScreeningStatus.KEYWORD_ONLY if model is None else ScreeningStatus.MODEL_APPROVED
-    output = _save_workbook(settings.output_directory, rows, status, reviews if model is not None else None, batch_id)
+    row_count = len(rows)
+    if initial_workbook is None:
+        output = _save_workbook(settings.output_directory, rows, status, reviews if model is not None else None, batch_id)
+    else:
+        output = initial_workbook
+        try:
+            row_count = append_initial_notices(output, rows)
+        except Exception as error:
+            raise RuntimeError(f"无法保存初筛工作簿「{output.name}」 · {error}") from error
     if reviews:
         report(f"{len(reviews)} 条公告未获得模型结论，已写入「待复核」。")
     if stop.is_set():
@@ -180,8 +192,11 @@ def run_collection(
                 f"采集已中断 · {progress.source.name} · {progress.page_location}"
                 f" · 已完成 {progress.completed_pages} 页"
             )
-    report(f"已导出 {len(rows)} 条结果（{status}） · {output}")
-    return CollectionResult(output, len(rows), collection_status, batch_id)
+    if initial_workbook is None:
+        report(f"已导出 {row_count} 条结果（{status}） · {output}")
+    else:
+        report(f"已追加 {row_count} 条初筛结果 · {output}")
+    return CollectionResult(output, row_count, collection_status, batch_id)
 
 
 def _refine_notice(
