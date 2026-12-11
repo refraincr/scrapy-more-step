@@ -7,7 +7,8 @@ from procurement_collector import heimao, intermediary, jiangxi_bidding, jiangxi
 class ProcuringPartyTest(unittest.TestCase):
     def test_explicit_roles_follow_body_order(self):
         cases = (
-            (heimao.SOURCE, "<p>某代理公司受江西甲公司委托，对该项目进行招标采购。</p>", ("江西甲公司",)),
+            (heimao.SOURCE, "<p>采购代理机构：某代理公司受江西甲公司委托，对该项目进行招标采购。</p>",
+             ("江西甲公司",)),
             (xindian.SOURCE, "<p>1.采购人信息</p><p>名 称：某医院（东区）</p>", ("某医院（东区）",)),
             (intermediary.SOURCE, "<dl><dt>项目业主</dt><dd>某市规划局</dd></dl>", ("某市规划局",)),
             (jiangxi_bidding.SOURCE, "<table><tr><td>招标人</td><td>甲公司、乙公司（甲、乙园区）</td></tr></table>",
@@ -30,12 +31,18 @@ class ProcuringPartyTest(unittest.TestCase):
         self.assertEqual(extract_names(heimao.SOURCE, html), ("甲公司（东区，原名：甲厂）", "丙公司"))
 
     def test_missing_explicit_name(self):
-        html = "<p>采购人信息</p><p>地 址：某路</p><p>采购代理机构信息</p><p>名称：某代理</p>"
-        self.assertEqual(extract_names(xindian.SOURCE, html), ())
+        for heading in ("采购代理机构信息", "采购代理机构联系方式", "供应商相关信息"):
+            with self.subTest(heading=heading):
+                html = f"<p>采购人信息</p><p>地 址：某路</p><p>{heading}</p><p>名称：某公司</p>"
+                self.assertEqual(extract_names(xindian.SOURCE, html), ())
 
     def test_supplier_section_does_not_supply_a_missing_purchaser_name(self):
         for purchaser in ("<p>采购人信息</p>", "<p>采购人名称：</p>"):
-            for supplier in ("中标供应商信息", "成交供应商信息：", "中标单位信息"):
+            for supplier in ("中标供应商信息", "成交供应商信息：", "中标单位信息", "中标（成交）供应商信息"):
                 with self.subTest(purchaser=purchaser, supplier=supplier):
                     html = f"{purchaser}<p>2. {supplier}</p><p>名称：某供应商</p>"
                     self.assertEqual(extract_names(xindian.SOURCE, html), ())
+
+    def test_supplier_heading_ends_purchaser_section(self):
+        html = "<p>采购人信息</p><h2>二、中标供应商信息</h2><p>名称：某供应商</p>"
+        self.assertEqual(extract_names(xindian.SOURCE, html), ())

@@ -214,6 +214,11 @@ class DockerCollectionTest(unittest.TestCase):
             (heimao_detail("<p>招标人：甲公司、乙公司</p>"), ["甲公司", "乙公司"], False),
             (URLError("fixture timeout"), ["甲公司", "乙公司"], True),
             (heimao_detail("<p>采购项目名称：某项目</p>"), ["甲公司", "乙公司"], False),
+            (
+                heimao_detail("<p>采购人信息</p><p>中标供应商信息</p><p>名称：某供应商</p>"),
+                ["甲公司", "乙公司"],
+                False,
+            ),
             (heimao_detail("<p>采购人名称：丙公司</p>"), ["丙公司"], False),
         ]
         for run_id, (response, expected, failure) in enumerate(attempts, 2):
@@ -230,4 +235,4 @@ class DockerCollectionTest(unittest.TestCase):
         self.assertEqual(self.query("SELECT title,procuring_party_names,last_run_id FROM notices WHERE id=2"),
                          (("历史公告", None, 1),))
         self.assertEqual(self.query("SELECT COUNT(*) FROM notices"), ((2,),))
-        self.assertEqual(self.query("SELECT COUNT(*) FROM collection_runs"), ((5,),))
+        self.assertEqual(self.query("SELECT COUNT(*) FROM collection_runs"), ((1 + len(attempts),),))
