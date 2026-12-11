@@ -1,0 +1,29 @@
+import unittest
+
+from procuring_party import extract_names, split_names
+from procurement_collector import heimao, intermediary, jiangxi_bidding, jiangxi_emall, xindian
+
+
+class ProcuringPartyTest(unittest.TestCase):
+    def test_explicit_roles_follow_body_order(self):
+        cases = (
+            (heimao.SOURCE, "<p>某代理公司受江西甲公司委托，对该项目进行招标采购。</p>", ("江西甲公司",)),
+            (xindian.SOURCE, "<p>1.采购人信息</p><p>名 称：某医院（东区）</p>", ("某医院（东区）",)),
+            (intermediary.SOURCE, "<dl><dt>项目业主</dt><dd>某市规划局</dd></dl>", ("某市规划局",)),
+            (jiangxi_bidding.SOURCE, "<table><tr><td>招标人</td><td>甲公司、乙公司（甲、乙园区）</td></tr></table>",
+             ("甲公司", "乙公司（甲、乙园区）")),
+            (jiangxi_emall.SOURCE, "<p>采购单位名称：某小学</p>", ("某小学",)),
+        )
+        for source, fields, expected in cases:
+            with self.subTest(source=source):
+                html = ("<h1>采购人：标题里的单位</h1><p>项目名称：采购项目</p>"
+                        + fields + "<p>代理机构：某代理公司</p><p>供应商名称：某供应商</p>")
+                self.assertEqual(extract_names(source, html), expected)
+
+    def test_names_preserve_internal_punctuation(self):
+        self.assertEqual(split_names("甲公司（东区、南区）；乙公司（分部，第二园区）"),
+                         ("甲公司（东区、南区）", "乙公司（分部，第二园区）"))
+
+    def test_missing_explicit_name(self):
+        html = "<p>采购人信息</p><p>地 址：某路</p><p>采购代理机构信息</p><p>名称：某代理</p>"
+        self.assertEqual(extract_names(xindian.SOURCE, html), ())

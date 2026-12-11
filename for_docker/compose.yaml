@@ -1,0 +1,53 @@
+name: procurement-collector-docker
+
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-procurement}
+      MYSQL_USER: ${MYSQL_USER:-collector}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in for_docker/.env}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in for_docker/.env}
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./schema.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          MYSQL_PWD="$${MYSQL_PASSWORD}" mysql --protocol=TCP -h 127.0.0.1
+          -u "$${MYSQL_USER}" -D "$${MYSQL_DATABASE}"
+          -e 'SELECT 1 FROM collection_runs LIMIT 0' >/dev/null 2>&1
+      interval: 5s
+      timeout: 4s
+      retries: 30
+      start_period: 20s
+
+  collector:
+    image: procurement-collector:local
+    build:
+      context: ..
+      dockerfile: for_docker/Dockerfile
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      MYSQL_HOST: mysql
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-procurement}
+      MYSQL_USER: ${MYSQL_USER:-collector}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in for_docker/.env}
+      COLLECT_START_DATE: ${COLLECT_START_DATE:-}
+      COLLECT_END_DATE: ${COLLECT_END_DATE:-}
+      COLLECT_LOOKBACK_DAYS: ${COLLECT_LOOKBACK_DAYS:-30}
+      COLLECT_MAX_PAGES: ${COLLECT_MAX_PAGES:-10}
+      COLLECT_SOURCES: ${COLLECT_SOURCES:-heimao,xindian,intermediary,jiangxi_bidding,jiangxi_emall}
+      COLLECT_KEYWORDS: ${COLLECT_KEYWORDS:-}
+      COLLECT_EXCLUDED_PHRASES: ${COLLECT_EXCLUDED_PHRASES:-}
+      COLLECT_MODEL_ENABLED: ${COLLECT_MODEL_ENABLED:-false}
+      COLLECT_MODEL_BASE_URL: ${COLLECT_MODEL_BASE_URL:-}
+      COLLECT_MODEL_NAME: ${COLLECT_MODEL_NAME:-}
+      COLLECT_MODEL_API_KEY: ${COLLECT_MODEL_API_KEY:-}
+    stop_grace_period: 1m
+
+volumes:
+  mysql-data:
