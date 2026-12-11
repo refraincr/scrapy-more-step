@@ -1,12 +1,17 @@
 """Read desktop initial results and write formatted screening sheets."""
 
-from collections.abc import Iterable
-from contextlib import closing
+import ctypes
+import sys
+from collections.abc import Iterable, Iterator
+from contextlib import closing, contextmanager
+from ctypes import wintypes
 from dataclasses import dataclass
 from datetime import date, datetime
 from enum import StrEnum
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Lock
 from uuid import uuid4
 
 from openpyxl import load_workbook
@@ -20,6 +25,7 @@ HEADERS = ("公告标题", "发布日期", "公告来源", "公告类型", "详�
 COLLECTION_FILENAME_PREFIX = "采购公告-"
 INITIAL_WORKBOOK_SUFFIX = "-初筛.xlsx"
 WORKBOOK_ID_PATTERN = r"\d{8}-\d{6}(?:\.\d{6})?-[a-f0-9]{8}"
+_INITIAL_APPEND_LOCK = Lock()
 
 
 def new_workbook_id(timestamp: datetime, *, include_microseconds: bool = False) -> str:
@@ -75,6 +81,44 @@ def _initial_notices(values: Iterable[tuple[object, ...]]) -> list[SourcedNotice
 
 def append_initial_notices(path: Path, records: Iterable[SourcedNotice]) -> int:
     """Keep the selected initial sheet and save any new rows together."""
+    with _lock_initial_workbook(path):
+        return _append_initial_notices(path, records)
+
+
+@contextmanager
+def _lock_initial_workbook(path: Path) -> Iterator[None]:
+    if sys.platform != "win32":
+        with _INITIAL_APPEND_LOCK:
+            yield
+        return
+
+    # The mutex stays held across replacement of the workbook and is released if the process exits.
+    digest = sha256(str(path.resolve()).casefold().encode("utf-8")).hexdigest()
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    api.CreateMutexW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
+    api.CreateMutexW.restype = wintypes.HANDLE
+    api.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    api.WaitForSingleObject.restype = wintypes.DWORD
+    api.ReleaseMutex.argtypes = (wintypes.HANDLE,)
+    api.CloseHandle.argtypes = (wintypes.HANDLE,)
+    mutex = api.CreateMutexW(None, False, f"Local\\ProcurementCollector-Initial-{digest}")
+    if not mutex:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        result = api.WaitForSingleObject(mutex, 30_000)
+        if result == 0x102:  # WAIT_TIMEOUT
+            raise TimeoutError("另一个补采任务正在保存此初筛工作簿，请稍后重试。")
+        if result not in (0, 0x80):  # WAIT_OBJECT_0 or WAIT_ABANDONED
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            yield
+        finally:
+            api.ReleaseMutex(mutex)
+    finally:
+        api.CloseHandle(mutex)
+
+
+def _append_initial_notices(path: Path, records: Iterable[SourcedNotice]) -> int:
     original = path.stat()
     with closing(load_workbook(path)) as workbook:
         if "初筛结果" not in workbook.sheetnames:

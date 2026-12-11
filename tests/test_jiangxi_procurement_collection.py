@@ -312,7 +312,7 @@ class JiangxiProcurementBrowserTests(unittest.TestCase):
 <input placeholder="请选择区划" value="景德镇市">
 <input class="el-range-input" placeholder="开始日期" value="2026-12-01 00:00:00">
 <input class="el-range-input" placeholder="结束日期" value="2026-12-09 23:59:59">
-<button class="megaloscope" onclick="cutoff.textContent = '2026-12-09'; paint('首页新到公告')">搜索</button>
+<button class="megaloscope" onclick="cutoff.textContent = '2026-12-09'; paint('同名公告', '1')">搜索</button>
 <div class="conditionwrap_list"><span>共为您找到</span> <span>5880</span>
     <span>条内容，查询日期到</span> <span id="cutoff">2026-12-08</span></div>
 <ul class="contentListUl" id="results"></ul>
@@ -325,16 +325,16 @@ class JiangxiProcurementBrowserTests(unittest.TestCase):
   </span>
 </div>
 <script>
-function paint(title) {
-    results.innerHTML = '<li><a href="/maincms-web/articleJx?id=deadbeef">' + title +
+function paint(title, id) {
+    results.innerHTML = '<li><a href="/maincms-web/articleJx?id=' + id + '">' + title +
         '</a> <span>2026-12-09 12:00:00</span></li>';
 }
 function paginate(page) {
     active.textContent = page;
     nextPage.disabled = page === 588;
-    setTimeout(() => paint('第' + page + '页首条公告'), 1000);
+    setTimeout(() => paint('同名公告', page), 1000);
 }
-paint('查询前公告');
+paint('查询前公告', '0');
 </script>"""
 
         class Handler(BaseHTTPRequestHandler):
@@ -365,13 +365,13 @@ paint('查询前公告');
                         self.fail(f"{command} 超时：{reply}")
 
                     read("search 2026-12-01 2026-12-09")
-                    self.assertEqual(read("read 1")["rows"][0]["title"], "首页新到公告")
+                    self.assertEqual(read("read 1")["rows"][0]["url"], f"{origin}/maincms-web/articleJx?id=1")
                     read("jump 587")
                     self.assertIn("waiting", request("read 587"))
-                    self.assertEqual(read("read 587")["rows"][0]["title"], "第587页首条公告")
+                    self.assertEqual(read("read 587")["rows"][0]["url"], f"{origin}/maincms-web/articleJx?id=587")
                     read("next 588")
                     last = read("read 588")
-                    self.assertEqual(last["rows"][0]["title"], "第588页首条公告")
+                    self.assertEqual(last["rows"][0]["url"], f"{origin}/maincms-web/articleJx?id=588")
                     self.assertTrue(last["last"])
             finally:
                 server.shutdown()

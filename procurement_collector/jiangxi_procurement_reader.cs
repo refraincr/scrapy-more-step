@@ -314,9 +314,10 @@ internal sealed partial class SunshineReader
             }
             if (title.Length == 0)
                 title = string.Join(" ", titleParts);
+            string url = link == null ? "" : CachedValue(link);
             return new Row {
                 title = title, day = dateIndex < 0 ? "" : lines[dateIndex].Substring(0, 10), category = category,
-                url = link == null ? "" : CachedValue(link), identity = Name(item) + "|" + string.Join("|", lines),
+                url = url, identity = Name(item) + "|" + string.Join("|", lines) + "|" + url,
                 error = "", Element = link ?? item,
             };
         }
