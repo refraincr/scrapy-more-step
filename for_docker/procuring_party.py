@@ -25,6 +25,8 @@ class Detail:
 
 ROLE = r"(?:联合采购人|联合招标人|采购人|采购单位|招标人|招标单位|采购方|竞价采购单位)"
 PROJECT_OWNER = r"(?:委托单位|项目业主)"
+ROLE_QUALIFIER = r"(?:[（(][甲乙丙丁0-9]+[）)])?"
+JOINT_PURCHASER_ROLE = re.compile(r"[（(](?:联合体)?(?:牵头(?:人|单位)|成员(?:单位)?)[）)]\s*$")
 OTHER_PARTIES = (
     r"(?:采购|招标)?代理(?:机构|单位)|(?:中标(?:[（(]成交[）)])?|成交)?供应商|(?:中标|成交)单位"
 )
@@ -33,7 +35,9 @@ OTHER_FIELDS = (
     rf"{OTHER_PARTIES}|"
     r"公告发布(?:平台|单位)|采购项目|招标项目|项目|联系人|联系电话|联系\s*方式|联系地址|地址"
 )
-FIELD_START = re.compile(rf"\s*(?:{ROLE}|{PROJECT_OWNER}|{OTHER_FIELDS})(?:全称|名称|信息)?\s*[:：]")
+FIELD_START = re.compile(
+    rf"\s*(?:(?:{ROLE}|{PROJECT_OWNER}){ROLE_QUALIFIER}|{OTHER_FIELDS})(?:全称|名称|信息)?\s*[:：]"
+)
 NUMBERING = r"^(?:[（(]?[一二三四五六七八九十\d]+[）)、．.]\s*)+"
 BLOCKS = {"br", "dd", "div", "dt", "li", "p", "section", "td", "th", "tr"}
 IGNORE = "head, script, style, noscript, template, iframe, nav, header, footer, form, [hidden]"
@@ -65,16 +69,18 @@ def split_fields(line: str) -> Iterator[str]:
 
 
 def split_names(value: str) -> tuple[str, ...]:
-    """Split explicit lists while retaining commas and parenthesized text."""
+    """Split explicit lists and retain punctuation belonging to each name."""
     names = []
     start = 0
-    for index in delimiters(value, "、；;"):
+    for index in delimiters(value, "、，,；;"):
+        if value[index] in "，," and not JOINT_PURCHASER_ROLE.search(value, start, index):
+            continue
         names.append(value[start:index])
         start = index + 1
     names.append(value[start:])
     return tuple(dict.fromkeys(
         name for part in names
-        if (name := part.strip()) and name not in MISSING
+        if (name := part.strip().rstrip("。").rstrip()) and name not in MISSING
     ))
 
 
@@ -103,7 +109,7 @@ def extract_names(source: str, html: str, *, require_body: bool = False) -> tupl
     if require_body and not lines:
         raise SiteError("公告详情正文为空")
     roles = f"(?:{ROLE}|{PROJECT_OWNER})" if source == intermediary.SOURCE else ROLE
-    role = re.compile(rf"^{roles}(?:[（(][甲乙丙丁0-9]+[）)])?(?:全称|名称|信息)?\s*(?:[:：]\s*(.*))?$")
+    role = re.compile(rf"^{roles}{ROLE_QUALIFIER}(?:全称|名称|信息)?\s*(?:[:：]\s*(.*))?$")
     section = re.compile(rf"^{roles}信息\s*[:：]?$")
     name_field = re.compile(r"^名\s*称\s*[:：]\s*(.*)$")
     other_field = re.compile(r"^.{1,16}[:：]")
