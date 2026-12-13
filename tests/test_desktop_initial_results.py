@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from time import monotonic, sleep
 from tkinter import ttk
+from typing import Literal
 from unittest import TestCase, skipUnless
 from unittest.mock import Mock, patch
 
@@ -74,13 +75,16 @@ class DesktopInitialResultsTest(TestCase):
     def test_resume_validates_pages_before_starting(self) -> None:
         self._resume_from_high_page(failure="invalid")
 
-    def test_resume_cannot_reach_or_confirm_start_page(self) -> None:
-        for failure, reason in (("missing", "查询结果没有"), ("unconfirmed", "仍显示首页")):
-            with self.subTest(failure=failure):
-                log = self._resume_from_high_page(failure=failure)
-                self.assertIn("采集未完成", log)
-                self.assertIn("第 587 页", log)
-                self.assertIn(reason, log)
+    def test_resume_reports_missing_start_page(self) -> None:
+        log = self._resume_from_high_page(failure="missing")
+        self.assertIn("采集未完成", log)
+        self.assertIn("查询结果没有第 587 页", log)
+
+    def test_resume_reports_unconfirmed_start_page(self) -> None:
+        log = self._resume_from_high_page(failure="unconfirmed")
+        self.assertIn("采集未完成", log)
+        self.assertIn("第 587 页", log)
+        self.assertIn("仍显示首页", log)
 
     def test_resume_keeps_matches_before_later_page_failure(self) -> None:
         log = self._resume_from_high_page(failure="read", expected=(INTENT, "机房缺链接"))
@@ -95,7 +99,9 @@ class DesktopInitialResultsTest(TestCase):
         self.assertNotIn("已追加", log)
 
     def _resume_from_high_page(
-        self, max_pages: int = 2, last: bool = False, *, failure: str = "", expected: tuple[str, ...] = (),
+        self, max_pages: int = 2, last: bool = False, *,
+        failure: Literal["", "invalid", "missing", "unconfirmed", "read", "locked"] = "",
+        expected: tuple[str, ...] = (),
     ) -> str:
         start = date(2026, 12, 1)
         next_link = INTENT_LINK.replace("836661f4", "cdc055c3")
