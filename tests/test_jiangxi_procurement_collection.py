@@ -334,7 +334,7 @@ function paginate(page) {
     nextPage.disabled = page === 588;
     setTimeout(() => paint('同名公告', page), 1000);
 }
-paint('查询前公告', '0', '2026-12-10');
+paint('查询前公告', '0', '2026-12-08');
 </script>"""
 
         class Handler(BaseHTTPRequestHandler):
