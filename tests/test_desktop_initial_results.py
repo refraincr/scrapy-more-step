@@ -64,6 +64,93 @@ class InitialResultsTest(TestCase):
 
 @skipUnless(sys.platform == "win32", "Windows Tk desktop")
 class DesktopInitialResultsTest(TestCase):
+    def test_resume_marks_prior_rounds_and_manual_exclusion_uses_updated_batch(self) -> None:
+        @contextmanager
+        def open_search(_url: str, *, stop: Event) -> Iterator[Request]:
+            replies: dict[str, ReaderReply] = {
+                f"search {DAY.isoformat()} {DAY.isoformat()}": {},
+                "read 1": {"rows": [{"title": "新机房公告", "url": INTENT_LINK, "day": DAY.isoformat(),
+                                    "category": "采购公告", "identity": "新增", "error": ""}], "last": True},
+            }
+            yield replies.__getitem__
+
+        def controls(parent: tk.Misc) -> Iterator[tk.Misc]:
+            for child in parent.winfo_children():
+                yield child
+                yield from controls(child)
+
+        def wait() -> None:
+            deadline = monotonic() + 5
+            while window.start_button.instate(["disabled"]) and monotonic() < deadline:
+                root.update()
+                sleep(0.01)
+            self.assertTrue(window.start_button.instate(["!disabled"]), window.log.get("1.0", "end"))
+
+        def resume() -> None:
+            window.resume_button.invoke()
+            (dialog,) = [w for w in window.winfo_children() if isinstance(w, tk.Toplevel)]
+            widgets = list(controls(dialog))
+            for w in widgets:
+                if isinstance(w, ttk.Spinbox):
+                    w.set("1")
+            (confirm,) = [w for w in widgets if isinstance(w, ttk.Button) and w.cget("text") == "开始补采"]
+            confirm.invoke()
+            wait()
+
+        def opened(button: ttk.Button) -> Path:
+            launch.reset_mock()
+            button.invoke()
+            launch.assert_called_once()
+            return Path(launch.call_args.args[0])
+
+        response = {"choices": [{"message": {"content": json.dumps({"decision": "保留"})}}]}
+        with (
+            TemporaryDirectory() as directory,
+            patch("procurement_collector.__main__.load_saved_model",
+                  return_value=ModelSettings("https://model.example/v1", "test-model", "fixture")),
+            patch("procurement_collector.__main__.send_request", return_value=json.dumps(response).encode()),
+            patch("procurement_collector.__main__.os.startfile") as launch,
+            patch("procurement_collector.jiangxi_procurement.open_reader", open_search),
+        ):
+            path = Path(directory)
+            run_collection(CollectionSettings(DAY, DAY, 1, path, keywords=("机房",)),
+                           report=lambda _: None, initial_only=True, sources=[
+                               CollectionSource("另一站", lambda: (notice for notice in (MATCH,))),
+                           ])
+            for restart in (False, True):
+                root = tk.Tk()
+                try:
+                    window = CollectorWindow(root)
+                    window.keywords_path = path / "keywords.json"
+                    window.keywords_path.write_text(json.dumps({"included": ["机房"], "excluded_phrases": []}),
+                                                    encoding="utf-8")
+                    window.output_directory.set(directory)
+                    window.start_date.set(DAY.isoformat())
+                    window.end_date.set(DAY.isoformat())
+                    if not restart:
+                        window.exclude_button.invoke()
+                        wait()
+                        old = opened(window.open_excluded_button), opened(window.open_refined_button)
+                        self.assertNotIn("补采前生成", window.round_selector.get())
+                        resume()
+                        self.assertIn("补采前生成", window.round_selector.get())
+                        window.exclude_button.invoke()
+                        wait()
+                        new = opened(window.open_excluded_button), opened(window.open_refined_button)
+                        self.assertNotEqual(old, new)
+                        with closing(load_workbook(new[1])) as book:
+                            self.assertEqual([r[0] for r in list(book["精筛结果"].values)[1:]],
+                                             [MATCH.title, "新机房公告"])
+                        resume()  # Only the same link, so the latest round is still current.
+                    self.assertNotIn("补采前生成", window.round_selector.get())
+                    self.assertEqual((opened(window.open_excluded_button), opened(window.open_refined_button)), new)
+                    window.round_selector.current(1)
+                    window.round_selector.event_generate("<<ComboboxSelected>>")
+                    self.assertIn("补采前生成", window.round_selector.get())
+                    self.assertEqual((opened(window.open_excluded_button), opened(window.open_refined_button)), old)
+                finally:
+                    root.destroy()
+
     def test_resume_merges_the_selected_batch_from_a_high_page(self) -> None:
         for limit, last in ((2, False), (100, True)):
             with self.subTest(limit=limit, last=last):

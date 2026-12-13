@@ -17,7 +17,8 @@ from . import jiangxi_procurement
 from .model import MODEL_CONCURRENCY, ModelError, ModelSettings, SendModelRequest, exclusion_reason, send_request
 from .workbooks import (
     COLLECTION_FILENAME_PREFIX, INITIAL_WORKBOOK_SUFFIX, WORKBOOK_ID_PATTERN,
-    ScreenedNotice, ScreeningStatus, SourcedNotice, new_workbook_id, read_initial_notices, write_notice_sheet,
+    ScreenedNotice, ScreeningStatus, SourcedNotice, new_workbook_id, read_initial_snapshot, saved_revision,
+    set_revision, write_notice_sheet,
 )
 
 
@@ -26,6 +27,7 @@ class ExclusionResult:
     excluded_workbook: Path
     refined_workbook: Path
     interrupted: bool = False
+    before_resume: bool = False
 
 
 _INITIAL_FILENAME = compile(rf"{escape(COLLECTION_FILENAME_PREFIX)}({WORKBOOK_ID_PATTERN})"
@@ -49,12 +51,15 @@ def saved_exclusion_rounds(initial_workbook: Path) -> dict[str, ExclusionResult]
     batch = initial_workbook.name.removesuffix(INITIAL_WORKBOOK_SUFFIX)
     filename = compile(rf"{escape(batch)}-({WORKBOOK_ID_PATTERN}){escape(_REFINED_SUFFIX)}")
     rounds = {}
+    revision = saved_revision(initial_workbook)
     for refined in initial_workbook.parent.glob(f"{COLLECTION_FILENAME_PREFIX}*{_REFINED_SUFFIX}"):
         match = filename.fullmatch(refined.name)
         if match and refined.is_file():
             excluded = refined.with_name(f"{batch}-{match[1]}{_EXCLUDED_SUFFIX}")
             if excluded.is_file():
-                rounds[match[1]] = ExclusionResult(excluded, refined)
+                # Legacy pairs have no revision and predate the first successful append.
+                prior = revision is not None and saved_revision(refined) != revision
+                rounds[match[1]] = ExclusionResult(excluded, refined, before_resume=prior)
     return dict(sorted(rounds.items(), key=lambda item: _run_sort_key(item[0], item[1].refined_workbook), reverse=True))
 
 
@@ -77,7 +82,7 @@ def run_intelligent_exclusion(
     """Use the saved initial workbook as the source of truth for the round."""
     if not initial_workbook.name.endswith(INITIAL_WORKBOOK_SUFFIX):
         raise ValueError("请选择带有采集批次号的初筛文件。")
-    records = read_initial_notices(initial_workbook)
+    records, revision = read_initial_snapshot(initial_workbook)
     stop_event = stop if stop is not None else Event()
 
     def send_if_running(request: Request, timeout: float) -> bytes:
@@ -125,6 +130,9 @@ def run_intelligent_exclusion(
     excluded_sheet.title = "排除结果"
     write_notice_sheet(excluded_sheet, excluded, reason_header="排除理由")
     refined_book = Workbook(iso_dates=True)
+    if revision is not None:
+        set_revision(excluded_book, revision)
+        set_revision(refined_book, revision)
     refined_sheet = refined_book["Sheet"]
     refined_sheet.title = "精筛结果"
     write_notice_sheet(refined_sheet, retained)

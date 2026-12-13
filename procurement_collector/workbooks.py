@@ -13,8 +13,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
 from uuid import uuid4
+from xml.etree.ElementTree import ParseError, fromstring
+from zipfile import BadZipFile, ZipFile
 
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
+from openpyxl.packaging.custom import CustomPropertyList, StringProperty
 from openpyxl.styles import Font, PatternFill
 from openpyxl.worksheet.worksheet import Worksheet
 
@@ -55,11 +58,39 @@ class ScreenedNotice:
     reason: str | None = None
 
 
-def read_initial_notices(path: Path) -> list[SourcedNotice]:
+_REVISION = "ProcurementInitialRevision"
+
+
+def saved_revision(path: Path) -> str | None:
+    """Read only the custom properties when listing rounds, without loading sheets."""
+    try:
+        with ZipFile(path) as archive:
+            properties = fromstring(archive.read("docProps/custom.xml"))
+    except (KeyError, BadZipFile, ParseError, OSError):
+        return None
+    return next((prop.findtext("{*}lpwstr") for prop in properties if prop.get("name") == _REVISION), None)
+
+
+def _properties(workbook: Workbook) -> CustomPropertyList[str]:
+    # openpyxl 3.1 exposes this attribute, but types-openpyxl omits it.
+    properties: CustomPropertyList[str] = workbook.custom_doc_props  # type: ignore[attr-defined]
+    return properties
+
+
+def set_revision(workbook: Workbook, revision: str) -> None:
+    properties = _properties(workbook)
+    if _REVISION in properties.names:
+        del properties[_REVISION]
+    properties.append(StringProperty(name=_REVISION, value=revision))
+
+
+def read_initial_snapshot(path: Path) -> tuple[list[SourcedNotice], str | None]:
     with closing(load_workbook(path, read_only=True)) as workbook:
         if "初筛结果" not in workbook.sheetnames:
             raise ValueError("初筛文件缺少「初筛结果」工作表。")
-        return _initial_notices(workbook["初筛结果"].values)
+        revision = next((prop.value for prop in _properties(workbook)
+                         if isinstance(prop, StringProperty) and prop.name == _REVISION), None)
+        return _initial_notices(workbook["初筛结果"].values), revision
 
 
 def _initial_notices(values: Iterable[tuple[object, ...]]) -> list[SourcedNotice]:
@@ -137,6 +168,7 @@ def _append_initial_notices(path: Path, records: Iterable[SourcedNotice]) -> int
             _append_notice_row(sheet, ScreenedNotice(record, ScreeningStatus.KEYWORD_ONLY))
             added += 1
         if added:
+            set_revision(workbook, uuid4().hex)
             sheet.auto_filter.ref = sheet.dimensions
             workbook.iso_dates = True
             with TemporaryDirectory(dir=path.parent) as directory:

@@ -190,14 +190,19 @@ class CollectorWindow(ttk.Frame):
                 self.rounds = saved_exclusion_rounds(self.result)
             except OSError as error:
                 self._log(f"无法读取排除轮次：{error}")
-        self.round_selector.configure(values=tuple(self.rounds))
+        labels = {run_id: run_id for run_id in self.rounds}
+        for run_id, result in self.rounds.items():
+            if result.before_resume:
+                labels[run_id] += "（补采前生成）"
+        self.round_labels = {label: run_id for run_id, label in labels.items()}
+        self.round_selector.configure(values=tuple(self.round_labels))
         selected = next((key for key, result in self.rounds.items() if result.refined_workbook == preferred_refined),
                         next(iter(self.rounds), ""))
-        self.round_selector.set(selected)
+        self.round_selector.set(labels.get(selected, ""))
         self._select_round()
 
     def _select_round(self, _event: tk.Event[ttk.Combobox] | None = None) -> None:
-        self.exclusion_result = self.rounds.get(self.round_selector.get())
+        self.exclusion_result = self.rounds.get(self.round_labels.get(self.round_selector.get(), ""))
         self._refresh_result_buttons()
 
     def _refresh_result_buttons(self) -> None:
