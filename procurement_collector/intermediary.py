@@ -4,6 +4,7 @@ import json
 from collections.abc import Callable, Generator
 from datetime import date, datetime
 from http.client import HTTPException
+from threading import Event
 from urllib.parse import quote, urlsplit
 from urllib.request import Request
 
@@ -15,6 +16,8 @@ ORIGIN = "https://jxswszjcs.jxzwfww.gov.cn"
 HOME_URL = f"{ORIGIN}/jx-zjcs-qt/home"
 NOTICE_URL = f"{ORIGIN}/jx-zjcs-qt/purchaseNotice"
 RESULTS_URL = f"{ORIGIN}/jx-zjcs-pub/api/purchaseNotice/rest"
+PAGE_INTERVAL_SECONDS = 1
+HOMEPAGE_RETRY_SECONDS = 3
 
 SendSearchRequest = Callable[[Request], str]
 
@@ -33,16 +36,23 @@ def _fetch_list(request: Request) -> str:
     return fetch_text(request, validate_url=_reject_homepage)
 
 
-def source(start: date, end: date, max_pages: int, *, send: SendSearchRequest = _fetch_list) -> CollectionSource:
-    return CollectionSource(SOURCE, lambda: _read_notices(start, end, max_pages, send))
+def source(
+    start: date, end: date, max_pages: int, *, send: SendSearchRequest = _fetch_list, stop: Event | None = None,
+) -> CollectionSource:
+    return CollectionSource(SOURCE, lambda: _read_notices(start, end, max_pages, send, stop or Event()))
 
 
 def _read_notices(
-    start: date, end: date, max_pages: int, send: SendSearchRequest
+    start: date, end: date, max_pages: int, send: SendSearchRequest, stop: Event,
 ) -> Generator[SourceEvent, None, None]:
     for page_number in range(1, max_pages + 1):
         yield PageProgress(QUERY, page_number, max_pages)
-        records, total_pages = _load_page(start, end, page_number, send)
+        if stop.is_set() or (page_number > 1 and stop.wait(PAGE_INTERVAL_SECONDS)):
+            return
+        page = _load_page(start, end, page_number, send, stop)
+        if page is None:
+            return
+        records, total_pages = page
         for record in records:
             try:
                 notice = _parse_notice(record)
@@ -55,7 +65,9 @@ def _read_notices(
             break
 
 
-def _load_page(start: date, end: date, page_number: int, send: SendSearchRequest) -> tuple[list[object], int]:
+def _load_page(
+    start: date, end: date, page_number: int, send: SendSearchRequest, stop: Event,
+) -> tuple[list[object], int] | None:
     # The search button sends 0. The pager sends the displayed page number.
     request_page = 0 if page_number == 1 else page_number
     query = {
@@ -74,6 +86,8 @@ def _load_page(start: date, end: date, page_number: int, send: SendSearchRequest
         try:
             body = send(request)
         except _HomepageRedirect:
+            if stop.wait(HOMEPAGE_RETRY_SECONDS):
+                return None
             body = send(request)
     except (OSError, HTTPException, UnicodeError) as error:
         raise SiteError(f"无法读取采购公告列表（{error}）") from error

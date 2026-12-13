@@ -7,6 +7,7 @@ from email.message import Message
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from unittest.mock import patch
 from urllib.request import Request
 from urllib.response import addinfourl
@@ -47,26 +48,48 @@ def monitoring_page(page: int) -> tuple[str, str]:
 
 
 @contextmanager
-def respond_to_five_page_search(*fifth_page_responses: tuple[str, str]) -> Iterator[list[bytes]]:
+def respond_to_five_page_search(
+    *fifth_page_responses: tuple[str, str], minimum_retry_delay: float = 0,
+) -> Iterator[list[bytes]]:
     responses = iter([*(monitoring_page(page) for page in range(1, 5)), *fifth_page_responses])
     requests: list[bytes] = []
+    last_request_at: dict[bytes, float] = {}
+    elapsed = 0.0
+    stop = Event()
+
+    def wait(seconds: float) -> bool:
+        nonlocal elapsed
+        elapsed += seconds
+        return stop.is_set()
 
     def open_url(request: Request, timeout: float) -> addinfourl:
         assert isinstance(request.data, bytes)
         requests.append(request.data)
-        url, body = next(responses)
+        previous = last_request_at.get(request.data)
+        last_request_at[request.data] = elapsed
+        if previous is not None and elapsed - previous < minimum_retry_delay:
+            url, body = HOME, "<html>首页</html>"
+        else:
+            url, body = next(responses)
         return addinfourl(BytesIO(body.encode()), Message(), url, 200)
 
-    with patch("procurement_collector.sources.urlopen", open_url):
+    with (
+        patch("procurement_collector.sources.urlopen", open_url),
+        patch.object(stop, "wait", wait),
+        patch.object(intermediary, "Event", return_value=stop),
+    ):
         yield requests
 
 
-def collect_five_pages(directory: str, messages: list[str], *later_sources: CollectionSource) -> CollectionResult:
+def collect_five_pages(
+    directory: str, messages: list[str], *later_sources: CollectionSource, stop: Event | None = None,
+) -> CollectionResult:
     start, end = date(2026, 12, 7), date(2026, 12, 8)
     return run_collection(
         CollectionSettings(start, end, 5, Path(directory), keywords=("监控",), model=None),
-        sources=(intermediary.source(start, end, 5), *later_sources),
+        sources=(intermediary.source(start, end, 5, stop=stop), *later_sources),
         report=messages.append,
+        stop=stop,
     )
 
 
@@ -124,11 +147,13 @@ class IntermediaryCollectionTests(unittest.TestCase):
         self.assertEqual(page_numbers, [0, 2])
         self.assertIn("江西省网上中介服务超市 · 景德镇市 · 第 2 页（最多 2 页）", messages)
 
-    def test_retries_page_five_after_a_homepage_redirect(self) -> None:
+    def test_waits_before_retrying_page_five_after_a_homepage_redirect(self) -> None:
         messages: list[str] = []
         with (
             TemporaryDirectory() as directory,
-            respond_to_five_page_search((HOME, "<html>首页</html>"), monitoring_page(5)) as requests,
+            respond_to_five_page_search(
+                (HOME, "<html>首页</html>"), monitoring_page(5), minimum_retry_delay=2,
+            ) as requests,
         ):
             result = collect_five_pages(directory, messages)
 
@@ -157,6 +182,30 @@ class IntermediaryCollectionTests(unittest.TestCase):
         self.assertEqual([json.loads(data)["pageNumber"] for data in requests], [0, 2, 3, 4, 5, 5])
         self.assertIn(
             "江西省网上中介服务超市 · 未完成 · 景德镇市 · 第 5 页 · 已完成 4 页 · 列表请求跳转到站点首页",
+            messages,
+        )
+
+    def test_interruption_during_retry_wait_keeps_completed_pages(self) -> None:
+        stop = Event()
+        messages: list[str] = []
+
+        def wait(seconds: float) -> bool:
+            if seconds == intermediary.HOMEPAGE_RETRY_SECONDS:
+                stop.set()
+            return stop.is_set()
+
+        with (
+            TemporaryDirectory() as directory,
+            respond_to_five_page_search((HOME, "<html>首页</html>")) as requests,
+            patch.object(stop, "wait", wait),
+        ):
+            result = collect_five_pages(directory, messages, stop=stop)
+
+        self.assertEqual(result.status, CollectionStatus.INTERRUPTED)
+        self.assertEqual(result.row_count, 4)
+        self.assertEqual([json.loads(data)["pageNumber"] for data in requests], [0, 2, 3, 4, 5])
+        self.assertIn(
+            "采集已中断 · 江西省网上中介服务超市 · 景德镇市 · 第 5 页 · 已完成 4 页",
             messages,
         )
 

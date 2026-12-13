@@ -102,7 +102,8 @@ class DesktopIntelligentExclusionTest(TestCase):
                     root.destroy()
 
             def select(selector: ttk.Combobox, value: str) -> None:
-                selector.set(value)
+                labels = window.batch_labels if selector is window.batch_selector else window.round_labels
+                selector.set(next(label for label, run_id in labels.items() if run_id == value))
                 selector.event_generate("<<ComboboxSelected>>")
 
             with start_desktop() as (root, window):
@@ -120,7 +121,7 @@ class DesktopIntelligentExclusionTest(TestCase):
                 self.wait_for_idle(root, window)
                 old_excluded = opened(window.open_excluded_button)
                 old_refined = opened(window.open_refined_button)
-                old_round = window.round_selector.get()
+                old_round = window.round_labels[window.round_selector.get()]
                 title = "其他单位网络采购"
                 window.start_button.invoke()
                 self.wait_for_idle(root, window)
@@ -139,7 +140,7 @@ class DesktopIntelligentExclusionTest(TestCase):
                 self.wait_for_idle(root, window)
                 new_excluded = opened(window.open_excluded_button)
                 new_refined = opened(window.open_refined_button)
-                new_round = window.round_selector.get()
+                new_round = window.round_labels[window.round_selector.get()]
                 self.assertNotEqual(new_round, old_round)
                 for round_id, excluded, refined in (
                     (old_round, old_excluded, old_refined), (new_round, new_excluded, new_refined),
@@ -163,8 +164,8 @@ class DesktopIntelligentExclusionTest(TestCase):
                 self.assertEqual(self.read_rows(second, "初筛结果", HEADERS)[0][0], title)
                 self.assertTrue(window.open_refined_button.instate(["disabled"]))
                 select(window.batch_selector, batch_id)
-                self.assertEqual(window.round_selector.get(), new_round)
-                self.assertEqual(tuple(window.round_selector["values"]), (new_round, old_round, legacy_round))
+                self.assertEqual(window.round_labels[window.round_selector.get()], new_round)
+                self.assertEqual(tuple(window.round_labels.values()), (new_round, old_round, legacy_round))
                 self.assertEqual(opened(window.open_excluded_button), new_excluded)
                 self.assertEqual(opened(window.open_refined_button), new_refined)
                 select(window.round_selector, old_round)
@@ -263,6 +264,8 @@ class DesktopIntelligentExclusionTest(TestCase):
                 self.assertEqual(peak, 4)
                 self.assertCountEqual(received, TITLES)
                 self.assertEqual(window.status.get(), "智能排除完成", window.log.get("1.0", "end"))
+                self.assertIn("排除 1 条 · 未完成判断 4 条", window.task_summary.get())
+                self.assertIs(window.primary_action, window.open_refined_button)
                 log = window.log.get("1.0", "end")
                 for failure in ("模型请求超时", "模型额度不足", "无法解析模型回复"):
                     self.assertIn(failure, log)
@@ -350,6 +353,7 @@ class DesktopIntelligentExclusionTest(TestCase):
                 release_pending.set()
                 self.wait_for_idle(root, window)
                 self.assertEqual(window.status.get(), "智能排除已中断", window.log.get("1.0", "end"))
+                self.assertIn("排除 1 条 · 未完成判断 6 条", window.task_summary.get())
                 self.assertCountEqual(received, TITLES[:5])
 
                 window.open_button.invoke()

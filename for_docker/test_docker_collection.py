@@ -160,9 +160,12 @@ class DockerCollectionTest(unittest.TestCase):
     def test_all_sources_and_review_and_detail_failure(self):
         self.initialize()
         details = {
-            self.heimao_link("a"): heimao_detail("<p>招标人：甲公司（东区）、乙公司</p><p>代理机构：某公司</p>"),
+            self.heimao_link("a"): heimao_detail(
+                "<p><span>采购人（甲）：甲公司（东区）</span><span>采购人 （乙）：乙公司</span></p>"
+                "<p>代理机构：某公司</p>"
+            ),
             self.heimao_link("failure"): URLError("fixture detail unavailable"),
-            self.heimao_link("missing"): heimao_detail("<p>供应商名称：某供应商</p>"),
+            self.heimao_link("missing"): heimao_detail("<p>采购人信息</p><h2>二、中标信息</h2><p>名称：某供应商</p>"),
             self.heimao_link("filtered"): heimao_detail("<p>采购人：网络科技公司</p>"),
             XINDIAN_PUBLIC: '<div class="ewb-info-main"><p>采购人名称：某医院</p><p>供应商：某供应商</p></div>',
             INTERMEDIARY_DETAIL: json.dumps({"code": "200", "data": {
@@ -215,7 +218,7 @@ class DockerCollectionTest(unittest.TestCase):
             (URLError("fixture timeout"), ["甲公司", "乙公司"], True),
             (heimao_detail("<p>采购项目名称：某项目</p>"), ["甲公司", "乙公司"], False),
             (
-                heimao_detail("<p>采购人信息</p><p>中标供应商信息</p><p>名称：某供应商</p>"),
+                heimao_detail("<p>采购人信息</p><p>成交信息</p><p>名称：某供应商</p>"),
                 ["甲公司", "乙公司"],
                 False,
             ),

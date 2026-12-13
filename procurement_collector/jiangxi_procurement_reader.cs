@@ -124,7 +124,7 @@ internal sealed partial class SunshineReader
             if (command.Length != 2 || !int.TryParse(command[1], out number) || number < 1)
                 return new { error = "收到无效的江西省政府采购网读取命令。" };
             if (!IsList(document))
-                return Wait("请打开江西省政府采购网的公告搜索列表");
+                return Wait("采集窗口尚未显示公告搜索列表");
             var result = Snapshot(nodes);
             switch (command[0])
             {
@@ -233,7 +233,7 @@ internal sealed partial class SunshineReader
             if (!FormMatches(nodes))
             {
                 if (number > 1 || loaded != null)
-                    return Wait("请恢复景德镇市及本次采集的发布日期范围");
+                    return Wait("公告列表的区划或发布日期范围与本次查询不一致");
                 if (initialResult == null)
                     initialResult = result;
                 submitted = false;
@@ -394,7 +394,7 @@ internal sealed partial class SunshineReader
             if (number != expectedPage + 1)
                 return new { error = "申请翻页的页码不连续。" };
             if (!MatchesLoaded(nodes, result) || result.Next == null)
-                return Wait("翻页前请恢复原查询条件及第 " + expectedPage + " 页公告列表");
+                return Wait("未找到原查询的第 " + expectedPage + " 页公告列表或下一页控件");
             if (!Invoke(result.Next))
                 return new { error = "无法操作第 " + number + " 页的「下一页」控件。" };
             expectedPage = number;

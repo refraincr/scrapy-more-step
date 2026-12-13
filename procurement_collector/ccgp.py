@@ -8,21 +8,57 @@ from urllib.parse import urlencode, urljoin, urlsplit
 from urllib.request import Request
 
 from bs4 import BeautifulSoup, Tag
+from playwright import sync_api
 
-from .sources import CollectionSource, Notice, PageProgress, SiteError, SourceEvent, fetch_text
+from .sources import CollectionSource, Notice, PageProgress, SiteError, SourceEvent
+from .sunshine_uia import browser_executable
 
 
 SOURCE = "中国政府采购网"
 SEARCH_URL = "https://search.ccgp.gov.cn/bxsearch"
 FULL_TEXT_QUERY = "景德镇"
 PAGE_SIZE = 20
+BROWSER_TIMEOUT_MS = 20_000
 RESULT_COUNT = re.compile(r"共\s*找到\s*(\d+)\s*条")
 PUBLISHED_DATE = re.compile(r"^([0-9]{4}[.\-][0-9]{2}[.\-][0-9]{2})(?=\s|\||$)")
 FetchSearchPage = Callable[[Request], str]
 
 
-def source(start: date, end: date, max_pages: int, *, fetch: FetchSearchPage = fetch_text) -> CollectionSource:
+def source(start: date, end: date, max_pages: int, *, fetch: FetchSearchPage | None = None) -> CollectionSource:
+    if fetch is None:
+        return CollectionSource(SOURCE, lambda: _read_with_chrome(start, end, max_pages))
     return CollectionSource(SOURCE, lambda: _read_notices(start, end, max_pages, fetch))
+
+
+def _read_with_chrome(start: date, end: date, max_pages: int) -> Generator[SourceEvent, None, None]:
+    chrome = browser_executable().resolve()
+    if not chrome.is_file():
+        raise SiteError(f"找不到 Chrome for Testing（{chrome}）。请核对程序目录下的 browser 目录。")
+
+    try:
+        with sync_api.sync_playwright() as playwright:
+            browser = playwright.chromium.launch(
+                executable_path=chrome, headless=False, timeout=BROWSER_TIMEOUT_MS,
+            )
+            try:
+                page = browser.new_page()
+
+                def fetch(request: Request) -> str:
+                    response = page.goto(
+                        request.full_url, wait_until="domcontentloaded", timeout=BROWSER_TIMEOUT_MS,
+                    )
+                    if response is None:
+                        raise SiteError("浏览器未收到采购公告搜索页响应")
+                    if not response.ok:
+                        raise SiteError(f"无法读取采购公告搜索结果（HTTP {response.status}）")
+                    return page.content()
+
+                yield from _read_notices(start, end, max_pages, fetch)
+            finally:
+                browser.close()
+    except sync_api.Error as error:
+        reason = str(error).partition("\n")[0] or type(error).__name__
+        raise SiteError(f"Chrome for Testing 采集失败（{reason}）") from error
 
 
 def _read_notices(start: date, end: date, max_pages: int, fetch: FetchSearchPage) -> Generator[SourceEvent, None, None]:

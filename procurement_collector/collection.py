@@ -1,6 +1,7 @@
 """Run one collection and export the results and pending reviews."""
 
 from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import date, datetime
 from enum import StrEnum
@@ -12,7 +13,8 @@ from openpyxl import Workbook
 
 from .heimao import SOURCE, FetchHtml, fetch_html, read_notices
 from .keywords import default_keywords, trim_keywords
-from .model import ModelError, ModelSettings, SendModelRequest, refine_title, send_request
+from .log_messages import LogLevel, LogMessage, SourceProgressMessage
+from .model import MODEL_CONCURRENCY, ModelError, ModelSettings, SendModelRequest, refine_title, send_request
 from .sources import CollectionSource, MatchesTitle, Notice, PageProgress, SiteError
 from .workbooks import (
     COLLECTION_FILENAME_PREFIX, INITIAL_WORKBOOK_SUFFIX, ScreenedNotice, ScreeningStatus, SourcedNotice,
@@ -48,6 +50,7 @@ class CollectionResult:
     workbook: Path
     row_count: int
     status: CollectionStatus
+    failed_sources: tuple[str, ...] = ()
     batch_id: str | None = None
 
     @property
@@ -93,7 +96,10 @@ class _SourceProgress:
                     if event.finished:
                         self.completed_pages += 1
                     else:
-                        report(f"{self.source.name} · {self.page_location}（最多 {event.max_pages} 页）")
+                        report(SourceProgressMessage(
+                            f"{self.source.name} · {self.page_location}（最多 {event.max_pages} 页）",
+                            self.source.name,
+                        ))
                 elif isinstance(event, SiteError):
                     self._report_failure(event, report, " · 已跳过一条公告")
                 else:
@@ -107,9 +113,10 @@ class _SourceProgress:
     def _report_failure(self, error: Exception, report: Callable[[str], None], detail: str = "") -> None:
         self.failed = True
         reason = str(error) or type(error).__name__
-        report(
-            f"{self.source.name} · 未完成 · {self.page_location} · 已完成 {self.completed_pages} 页{detail} · {reason}"
-        )
+        report(LogMessage(
+            f"{self.source.name} · 未完成 · {self.page_location} · 已完成 {self.completed_pages} 页{detail} · {reason}",
+            LogLevel.ERROR,
+        ))
 
 
 def run_collection(
@@ -139,38 +146,52 @@ def run_collection(
 
     rows: list[SourcedNotice] = []
     reviews: list[tuple[SourcedNotice, str]] = []
+    submitted: list[tuple[SourcedNotice, Future[bool]]] = []
+    pending: set[Future[bool]] = set()
     seen: set[tuple[str, str]] = set()
-    collection_status = CollectionStatus.COMPLETE
+    failed_sources: dict[str, None] = {}
     stop = stop if stop is not None else Event()
     progress: _SourceProgress | None = None
     if sources is None:
         sources = (CollectionSource(SOURCE, lambda: read_notices(fetch, settings.max_pages)),)
     source_iterator = iter(sources)
-    while not stop.is_set():
-        source = next(source_iterator, None)
-        if source is None or stop.is_set():
-            break
-        progress = _SourceProgress(source)
-        for notice in progress.read(report, stop, matches_keywords):
-            if not settings.start_date <= notice.published <= settings.end_date:
-                continue
-            key = (source.name, notice.link)
-            screening_texts = tuple(
-                text for text in (notice.project_names or (notice.title,)) if matches_keywords(text)
-            )
-            if not screening_texts or (notice.link and key in seen):
-                continue
-            if notice.link:
-                seen.add(key)
-            record = SourcedNotice(source.name, notice)
-            try:
-                if model is None or _refine_notice(screening_texts, model, send_model_request):
+    with ThreadPoolExecutor(max_workers=MODEL_CONCURRENCY) as executor:
+        while not stop.is_set():
+            source = next(source_iterator, None)
+            if source is None or stop.is_set():
+                break
+            progress = _SourceProgress(source)
+            for notice in progress.read(report, stop, matches_keywords):
+                if not settings.start_date <= notice.published <= settings.end_date:
+                    continue
+                key = (source.name, notice.link)
+                screening_texts = tuple(
+                    text for text in (notice.project_names or (notice.title,)) if matches_keywords(text)
+                )
+                if not screening_texts or (notice.link and key in seen):
+                    continue
+                if notice.link:
+                    seen.add(key)
+                record = SourcedNotice(source.name, notice)
+                if model is None:
                     rows.append(record)
                     _report_export_warnings(record, report)
-            except ModelError as error:
-                reviews.append((record, str(error)))
-        if progress.failed:
-            collection_status = CollectionStatus.PARTIAL
+                    continue
+                decision = executor.submit(_refine_notice, screening_texts, model, send_model_request)
+                submitted.append((record, decision))
+                pending.add(decision)
+                if len(pending) == MODEL_CONCURRENCY:
+                    _, pending = wait(pending, return_when=FIRST_COMPLETED)
+            if progress.failed:
+                failed_sources[source.name] = None
+
+    for record, decision in submitted:
+        try:
+            if decision.result():
+                rows.append(record)
+                _report_export_warnings(record, report)
+        except ModelError as error:
+            reviews.append((record, str(error)))
     status = ScreeningStatus.KEYWORD_ONLY if model is None else ScreeningStatus.MODEL_APPROVED
     row_count = len(rows)
     if initial_workbook is None:
@@ -188,7 +209,8 @@ def run_collection(
         except Exception as error:
             raise RuntimeError(f"无法保存初筛工作簿「{output.name}」 · {error}") from error
     if reviews:
-        report(f"{len(reviews)} 条公告未获得模型结论，已写入「待复核」。")
+        report(LogMessage(f"{len(reviews)} 条公告未获得模型结论，已写入「待复核」。", LogLevel.WARNING))
+    collection_status = CollectionStatus.PARTIAL if failed_sources else CollectionStatus.COMPLETE
     if stop.is_set():
         collection_status = CollectionStatus.INTERRUPTED
         if progress is None:
@@ -203,7 +225,7 @@ def run_collection(
     else:
         prefix = "采集未完成 · " if collection_status is CollectionStatus.PARTIAL else ""
         report(f"{prefix}已追加 {row_count} 条初筛结果 · {output}")
-    return CollectionResult(output, row_count, collection_status, batch_id)
+    return CollectionResult(output, row_count, collection_status, tuple(failed_sources), batch_id)
 
 
 def _refine_notice(
@@ -224,7 +246,8 @@ def _refine_notice(
 
 def _report_export_warnings(record: SourcedNotice, report: Callable[[str], None]) -> None:
     for warning in record.notice.export_warnings:
-        report(f"{record.source} · {record.notice.title} · {warning} Excel 对应字段留空。")
+        report(LogMessage(f"{record.source} · {record.notice.title} · {warning} Excel 对应字段留空。",
+                          LogLevel.WARNING))
 
 
 def _matches_keywords(text: str, keywords: tuple[str, ...], excluded_phrases: tuple[str, ...]) -> bool:

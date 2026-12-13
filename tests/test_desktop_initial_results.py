@@ -410,7 +410,10 @@ class DesktopInitialResultsTest(TestCase):
                     refine.assert_not_called()
                     log = window.log.get("1.0", "end")
                     self.assertEqual(window.status.get(), expected, log)
-                    self.assertEqual(window.open_button.cget("text"), "打开初筛")
+                    self.assertEqual(
+                        window.open_button.cget("text"),
+                        "打开初筛结果" if expected == "完成" else "打开已保存的初筛",
+                    )
                     window.open_button.invoke()
                     new_files = set(Path(directory).glob("*.xlsx"))
                     self.assertTrue(saved_files <= new_files)
@@ -422,7 +425,10 @@ class DesktopInitialResultsTest(TestCase):
                         titles = [cell.value for cell in workbook["初筛结果"]["A"]][1:]
                         expected_titles = [MATCH.title] if expected == "中断" else [MATCH.title, INTENT, "机房维护"]
                         self.assertEqual(titles, expected_titles)
+                    self.assertIs(window.primary_action, window.open_button)
+                    self.assertIn(f"已保存初筛 {len(expected_titles)} 条", window.task_summary.get())
                     if expected == "部分站点未完成":
+                        self.assertIn(f"未完成：{jiangxi_procurement.SOURCE}", window.task_summary.get())
                         self.assertIn("公告行没有可调用的详情入口", log)
                         self.assertIn("未读到采购项目名称", log)
             finally:

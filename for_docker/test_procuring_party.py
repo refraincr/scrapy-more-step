@@ -31,8 +31,19 @@ class ProcuringPartyTest(unittest.TestCase):
                          ("National Instruments, Inc.", "甲公司，中国分部"))
 
     def test_inline_numbered_purchaser_fields_are_separate_names(self):
-        html = "<p>采购人（甲）：National Instruments, Inc.，采购人（乙）：乙公司</p>"
-        self.assertEqual(extract_names(heimao.SOURCE, html), ("National Instruments, Inc.", "乙公司"))
+        for fields in (
+            "采购人（甲）：National Instruments, Inc.，采购人（乙）：乙公司",
+            "采购人（甲）：National Instruments, Inc.、采购人 （乙）：乙公司",
+            "采购人（甲）：National Instruments, Inc.｜采购人（乙）：乙公司",
+            "<span>采购人（甲）：National Instruments, Inc.</span><span>采购人（乙）：乙公司</span>",
+        ):
+            with self.subTest(fields=fields):
+                self.assertEqual(extract_names(heimao.SOURCE, f"<p>{fields}</p>"),
+                                 ("National Instruments, Inc.", "乙公司"))
+
+    def test_role_label_inside_name_parentheses_does_not_start_a_field(self):
+        html = "<p>采购人：甲公司（曾用名，采购人（甲）：旧公司）采购人（乙）：乙公司</p>"
+        self.assertEqual(extract_names(heimao.SOURCE, html), ("甲公司（曾用名，采购人（甲）：旧公司）", "乙公司"))
 
     def test_comma_separates_purchasers_with_explicit_joint_roles(self):
         html = "<p>采购人：甲公司（牵头单位），National Instruments, Inc.（成员单位）</p>"
@@ -68,5 +79,11 @@ class ProcuringPartyTest(unittest.TestCase):
                     self.assertEqual(extract_names(xindian.SOURCE, html), ())
 
     def test_supplier_heading_ends_purchaser_section(self):
-        html = "<p>采购人信息</p><h2>二、中标供应商信息</h2><p>名称：某供应商</p>"
+        for heading in ("<h2>二、中标供应商信息</h2>", "<h2>二、中标信息</h2>", "<p>二、成交信息：</p>"):
+            with self.subTest(heading=heading):
+                html = f"<p>采购人信息</p>{heading}<p>名称：某供应商</p><p>采购人名称：某医院</p>"
+                self.assertEqual(extract_names(xindian.SOURCE, html), ("某医院",))
+
+    def test_award_heading_is_not_the_value_of_an_empty_purchaser_field(self):
+        html = "<p>采购人名称：</p><p>中标信息</p><p>名称：某供应商</p>"
         self.assertEqual(extract_names(xindian.SOURCE, html), ())

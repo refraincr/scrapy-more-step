@@ -35,6 +35,8 @@ def _read_notices(max_pages: int, send: SendSearchRequest) -> Generator[SourceEv
                 except SiteError as error:
                     yield error
                     continue
+                if query == "昌江区" and "南昌" in notice.title:
+                    continue
                 yield notice
             yield PageProgress(query, page_number, max_pages, finished=True)
             if page_number * PAGE_SIZE >= total_records:

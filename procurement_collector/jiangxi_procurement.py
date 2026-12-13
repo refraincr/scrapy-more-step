@@ -28,13 +28,13 @@ def is_intent_title(title: str) -> bool:
 def source(
     start: date, end: date, max_pages: int, *,
     start_page: int = 1,
-    stop: Event | None = None, report: Callable[[str], None] = print, open_search: OpenSearch | None = None,
+    stop: Event | None = None, open_search: OpenSearch | None = None,
 ) -> CollectionSource:
     """Read project names for intents and resolve links for matching list titles."""
     stop = stop if stop is not None else Event()
     if start_page < 1:
         raise ValueError("起始页必须是正整数")
-    reader = partial(_read_notices, start, end, start_page, max_pages, stop, report,
+    reader = partial(_read_notices, start, end, start_page, max_pages, stop,
                      open_search or partial(open_reader, stop=stop))
     return CollectionSource(SOURCE, partial(reader, None), reader)
 
@@ -55,23 +55,18 @@ def _detail_link(value: str) -> str:
 
 def _wait(
     request: Request, command: str, ready: Callable[[ReaderReply], bool], task: str,
-    stop: Event, report: Callable[[str], None],
+    stop: Event,
 ) -> ReaderReply | None:
     started = monotonic()
-    prompted = False
     while not stop.is_set():
         reply = request(command)
         if stop.is_set():
             return None
         if ready(reply):
             return reply
-        reason = reply.get("waiting", "站点尚未返回结果")
-        elapsed = monotonic() - started
-        if elapsed >= WAIT_SECONDS:
+        if monotonic() - started >= WAIT_SECONDS:
+            reason = reply.get("waiting", "站点尚未返回结果")
             raise SiteError(f"{task}超时 · {reason}")
-        if elapsed >= 3 and not prompted:
-            report(f"{SOURCE} · {task} · {reason}。请在采集窗口按站点提示操作，确认后将自动继续。")
-            prompted = True
         stop.wait(0.5)
     return None
 
@@ -97,18 +92,17 @@ def _notice(
         category = "采购意向"
     if not category and "政府采购意向公告" in title:
         category = "采购意向"
-    warnings = () if category else ("无法确认公告类型。",)
-    return Notice(title, published, category, _detail_link(row["url"]), export_warnings=warnings)
+    return Notice(title, published, category, _detail_link(row["url"]))
 
 
 def _read_detail(
-    request: Request, position: int, notice: Notice, intent: bool, stop: Event, report: Callable[[str], None],
+    request: Request, position: int, notice: Notice, intent: bool, stop: Event,
 ) -> Notice | None:
-    _wait_for_action(request, f"open {position}", "等待打开公告详情", stop, report)
+    _wait_for_action(request, f"open {position}", "等待打开公告详情", stop)
     if intent:
-        reply = _wait(request, "detail projects", lambda reply: "projects" in reply, "等待读取采购项目名称", stop, report)
+        reply = _wait(request, "detail projects", lambda reply: "projects" in reply, "等待读取采购项目名称", stop)
     else:
-        reply = _wait(request, "detail", lambda reply: "url" in reply, "等待读取详情链接", stop, report)
+        reply = _wait(request, "detail", lambda reply: "url" in reply, "等待读取详情链接", stop)
     if reply is None:
         return None
     projects = tuple(name.strip() for name in reply.get("projects", []) if name.strip())
@@ -121,12 +115,12 @@ def _read_detail(
     return replace(notice, link=link, project_names=projects, export_warnings=warnings)
 
 
-def _wait_for_action(request: Request, command: str, task: str, stop: Event, report: Callable[[str], None]) -> None:
-    _wait(request, command, lambda reply: "waiting" not in reply, task, stop, report)
+def _wait_for_action(request: Request, command: str, task: str, stop: Event) -> None:
+    _wait(request, command, lambda reply: "waiting" not in reply, task, stop)
 
 
 def _read_notices(
-    start: date, end: date, start_page: int, max_pages: int, stop: Event, report: Callable[[str], None],
+    start: date, end: date, start_page: int, max_pages: int, stop: Event,
     open_search: OpenSearch, matches_title: MatchesTitle | None,
 ) -> Generator[SourceEvent, None, None]:
     yield PageProgress(REGION, start_page, max_pages)
@@ -134,19 +128,19 @@ def _read_notices(
         return
     seen_batches: set[tuple[str, ...]] = set()
     with open_search(ENTRY) as request:
-        _wait_for_action(request, f"search {start.isoformat()} {end.isoformat()}", "等待设置查询", stop, report)
+        _wait_for_action(request, f"search {start.isoformat()} {end.isoformat()}", "等待设置查询", stop)
         if start_page > 1:
-            first = _wait(request, "read 1", lambda reply: "rows" in reply, "等待查询结果刷新", stop, report)
+            first = _wait(request, "read 1", lambda reply: "rows" in reply, "等待查询结果刷新", stop)
             if first is None:
                 return
             if first.get("last"):
                 raise SiteError(f"查询结果没有第 {start_page} 页。")
             seen_batches.add(tuple(row["identity"] for row in first["rows"]))
-            _wait_for_action(request, f"jump {start_page}", f"等待跳转到第 {start_page} 页", stop, report)
+            _wait_for_action(request, f"jump {start_page}", f"等待跳转到第 {start_page} 页", stop)
         final_page = start_page + max_pages - 1
         for number in range(start_page, final_page + 1):
             page = _wait(request, f"read {number}", lambda reply: "rows" in reply,
-                         f"等待景德镇市公告第 {number} 页", stop, report)
+                         f"等待景德镇市公告第 {number} 页", stop)
             if page is None:
                 return
             batch = tuple(row["identity"] for row in page["rows"])
@@ -175,7 +169,7 @@ def _read_notices(
                 try:
                     if not list_available:
                         raise SiteError("无法返回列表以打开详情。")
-                    detail = _read_detail(request, position, notice, intent, stop, report)
+                    detail = _read_detail(request, position, notice, intent, stop)
                     if detail is None:
                         return
                     yield detail
@@ -187,7 +181,7 @@ def _read_notices(
                         yield replace(notice, export_warnings=(*notice.export_warnings, warning))
                 if list_available:
                     try:
-                        _wait_for_action(request, "return", "等待返回公告列表", stop, report)
+                        _wait_for_action(request, "return", "等待返回公告列表", stop)
                     except SiteError as error:
                         yield SiteError(f"{location} · {error}")
                         list_available = False
@@ -197,4 +191,4 @@ def _read_notices(
             if page.get("last") or number == final_page:
                 return
             yield PageProgress(REGION, number + 1, max_pages)
-            _wait_for_action(request, f"next {number + 1}", "等待打开下一页", stop, report)
+            _wait_for_action(request, f"next {number + 1}", "等待打开下一页", stop)

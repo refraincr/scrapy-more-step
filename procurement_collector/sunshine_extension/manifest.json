@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "景德镇阳光采购平台采集",
+  "version": "1.0.0",
+  "background": {"service_worker": "background.js"},
+  "host_permissions": ["http://127.0.0.1/*"],
+  "content_scripts": [
+    {
+      "matches": ["https://www.jdzygcg.com/notice/search*", "https://jdzygcg.com/notice/search*"],
+      "js": ["listing.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

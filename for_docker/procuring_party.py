@@ -25,19 +25,22 @@ class Detail:
 
 ROLE = r"(?:联合采购人|联合招标人|采购人|采购单位|招标人|招标单位|采购方|竞价采购单位)"
 PROJECT_OWNER = r"(?:委托单位|项目业主)"
-ROLE_QUALIFIER = r"(?:[（(][甲乙丙丁0-9]+[）)])?"
+ROLE_QUALIFIER = r"(?:\s*[（(]\s*[甲乙丙丁0-9]+\s*[）)])?"
 JOINT_PURCHASER_ROLE = re.compile(r"[（(](?:联合体)?(?:牵头(?:人|单位)|成员(?:单位)?)[）)]\s*$")
 OTHER_PARTIES = (
     r"(?:采购|招标)?代理(?:机构|单位)|(?:中标(?:[（(]成交[）)])?|成交)?供应商|(?:中标|成交)单位"
 )
-OTHER_SECTION = re.compile(rf"^(?:{OTHER_PARTIES}|项目联系)")
+AWARD_SECTION = r"(?:中标(?:[（(]成交[）)])?|成交)(?:信息|结果)"
+OTHER_SECTION = re.compile(rf"^(?:{OTHER_PARTIES}|项目联系|{AWARD_SECTION}\s*(?:[:：]|$))")
 OTHER_FIELDS = (
-    rf"{OTHER_PARTIES}|"
+    rf"{OTHER_PARTIES}|{AWARD_SECTION}|"
     r"公告发布(?:平台|单位)|采购项目|招标项目|项目|联系人|联系电话|联系\s*方式|联系地址|地址"
 )
 FIELD_START = re.compile(
-    rf"\s*(?:(?:{ROLE}|{PROJECT_OWNER}){ROLE_QUALIFIER}|{OTHER_FIELDS})(?:全称|名称|信息)?\s*[:：]"
+    rf"\s*(?:(?P<purchaser>(?:{ROLE}|{PROJECT_OWNER}){ROLE_QUALIFIER}(?:全称|名称|信息)?)"
+    rf"|(?:{OTHER_FIELDS})(?:全称|名称|信息)?)\s*[:：]"
 )
+FIELD_SEPARATORS = "、，,；;。|｜ \t\u3000"
 NUMBERING = r"^(?:[（(]?[一二三四五六七八九十\d]+[）)、．.]\s*)+"
 BLOCKS = {"br", "dd", "div", "dt", "li", "p", "section", "td", "th", "tr"}
 IGNORE = "head, script, style, noscript, template, iframe, nav, header, footer, form, [hidden]"
@@ -48,23 +51,31 @@ COMMISSIONED_PURCHASE = re.compile(
 )
 
 
-def delimiters(value: str, separators: str) -> Iterator[int]:
+def unparenthesized_positions(value: str) -> Iterator[int]:
     depth = 0
     for index, char in enumerate(value):
         if char in "(（":
             depth += 1
         elif char in ")）" and depth:
             depth -= 1
-        elif char in separators and depth == 0:
+        elif depth == 0:
             yield index
 
 
 def split_fields(line: str) -> Iterator[str]:
     start = 0
-    for index in delimiters(line, "、，,；;。 \t\u3000"):
-        if FIELD_START.match(line, index + 1):
+    field = FIELD_START.match(line)
+    for index in unparenthesized_positions(line):
+        if field and index < field.end():
+            continue
+        separated = line[index] in FIELD_SEPARATORS
+        if not separated and (not field or not field["purchaser"]):
+            continue
+        next_start = index + 1 if separated else index
+        next_field = FIELD_START.match(line, next_start)
+        if next_field and (separated or next_field["purchaser"]):
             yield line[start:index].strip()
-            start = index + 1
+            start, field = next_start, next_field
     yield line[start:].strip()
 
 
@@ -72,7 +83,9 @@ def split_names(value: str) -> tuple[str, ...]:
     """Split explicit lists and retain punctuation belonging to each name."""
     names = []
     start = 0
-    for index in delimiters(value, "、，,；;"):
+    for index in unparenthesized_positions(value):
+        if value[index] not in "、，,；;":
+            continue
         if value[index] in "，," and not JOINT_PURCHASER_ROLE.search(value, start, index):
             continue
         names.append(value[start:index])

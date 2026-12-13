@@ -27,6 +27,8 @@ class ExclusionResult:
     excluded_workbook: Path
     refined_workbook: Path
     interrupted: bool = False
+    excluded_count: int = 0
+    undecided_count: int = 0
     before_resume: bool | None = False
 
 
@@ -153,4 +155,5 @@ def run_intelligent_exclusion(
             raise
     interrupted = stop_event.is_set()
     report(f"本轮结果已保存 · 排除 {len(excluded)} 条 · 精筛 {len(retained)} 条")
-    return ExclusionResult(excluded_path, refined_path, interrupted)
+    undecided_count = sum(row.status is ScreeningStatus.UNDECIDED for row in retained)
+    return ExclusionResult(excluded_path, refined_path, interrupted, len(excluded), undecided_count)

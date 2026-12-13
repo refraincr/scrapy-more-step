@@ -1,3 +1,9 @@
 /.venv/
 /.mypy_cache/
 __pycache__/
+关键词设置.png
+关键字.md
+界面.md
+模型信息.md
+/release/
+/for_docker

@@ -1,0 +1,11 @@
+#!/bin/sh
+
+artifacts=$(git -c core.quotePath=false ls-files --full-name -- ':(top,icase)release/') || exit 1
+[ -n "$artifacts" ] || exit 0
+
+{
+    printf '%s\n' 'release/ 中的交付产物应保存在 Git 工作树之外或作为忽略文件。索引中的路径（最多显示 10 条）：'
+    printf '%s\n' "$artifacts" | sed -n '1,10p'
+    printf "%s\n" "完整列表：git ls-files -- ':(top,icase)release/'"
+} >&2
+exit 1

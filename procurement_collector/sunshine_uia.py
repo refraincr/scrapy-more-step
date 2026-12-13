@@ -152,8 +152,9 @@ def open_reader(url: str, *, stop: Event) -> Iterator[Request]:
     browser_path = browser_executable()
     if not browser_path.is_file():
         raise SiteError(
-            f"找不到 Chrome for Testing（{browser_path}）。源码运行请通过 PROCUREMENT_SUNSHINE_BROWSER "
-            f"指定 chrome.exe，现场验收候选版本为 {BROWSER_VERSION}。"
+            f"找不到 Chrome for Testing（{browser_path}）。已验收版本为 {BROWSER_VERSION}。"
+            "源码运行默认查找项目根目录的 browser\\chrome.exe，请保留完整的浏览器目录。"
+            "若设置了 PROCUREMENT_SUNSHINE_BROWSER，请核对它指向的 chrome.exe 路径。"
         )
     component = APP_DIRECTORY / COMPONENT
     try:

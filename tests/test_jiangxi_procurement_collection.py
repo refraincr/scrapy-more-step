@@ -102,7 +102,7 @@ class JiangxiProcurementTests(unittest.TestCase):
                 "search 2026-12-01 2026-12-09": {},
                 "read 1": {"rows": [
                     row("机房改造，类型待定", url=FIRST),
-                    row("另一个机房改造公告", category="变更公告"),
+                    row("另一个机房改造公告"),
                     row("机房升级采购计划", category="采购意向"),
                     row(INTENT, category="变更公告", url=SECOND),
                 ], "last": True},
@@ -133,12 +133,16 @@ class JiangxiProcurementTests(unittest.TestCase):
             ])
             self.assertEqual(result.status, CollectionStatus.COMPLETE)
             self.assertEqual(result.row_count, 4)
-            self.assertTrue(any("类型待定" in log and "无法确认公告类型" in log for log in logs))
-            self.assertTrue(any("另一个机房改造公告" in log and "站点尚未显示详情" in log for log in logs))
+            self.assertFalse(any("无法确认公告类型" in log for log in logs))
+            self.assertTrue(any(
+                "另一个机房改造公告" in log and "无法取得详情链接" in log and "站点尚未显示详情" in log
+                for log in logs
+            ))
             workbook = load_workbook(result.workbook)
             try:
                 sheet = workbook["采集结果"]
                 self.assertIsNone(sheet["D2"].value)
+                self.assertIsNone(sheet["D3"].value)
                 for coordinate in ("E3", "E4"):
                     self.assertIsNone(sheet[coordinate].value)
                     self.assertIsNone(sheet[coordinate].hyperlink)

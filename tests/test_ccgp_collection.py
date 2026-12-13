@@ -2,6 +2,7 @@ import unittest
 from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request
 
@@ -10,6 +11,7 @@ from openpyxl import load_workbook
 from procurement_collector import ccgp
 from procurement_collector.__main__ import SOURCE_BUILDERS
 from procurement_collector.collection import CollectionSettings, CollectionStatus, run_collection
+from procurement_collector.sources import SiteError
 
 
 SOURCE = "中国政府采购网"
@@ -37,6 +39,58 @@ def results(entries: list[str], total: int) -> str:
 
 
 class CcgpCollectionTests(unittest.TestCase):
+    def test_desktop_source_uses_visible_chrome_and_keeps_results_on_http_failure(self) -> None:
+        day = date(2026, 12, 8)
+        first_page = results([
+            listing(f"{DETAILS}/xjgg/t6.htm", "监控设备采购", "2026.12.08 09:00:00", "询价公告"),
+        ], 42)
+        messages: list[str] = []
+        with (
+            TemporaryDirectory() as directory,
+            patch.object(ccgp, "browser_executable") as browser_executable,
+            patch("playwright.sync_api.sync_playwright") as start_playwright,
+            patch("procurement_collector.sources.urlopen", side_effect=AssertionError("Unexpected direct request")),
+        ):
+            chrome = Path(directory).resolve() / "chrome.exe"
+            chrome.touch()
+            browser_executable.return_value = chrome
+            playwright = start_playwright.return_value.__enter__.return_value
+            browser = playwright.chromium.launch.return_value
+            page = browser.new_page.return_value
+            successful_response = Mock(ok=True, status=200)
+            failed_response = Mock(ok=False, status=429)
+            page.goto.side_effect = [successful_response, failed_response]
+            page.content.return_value = first_page
+
+            result = run_collection(
+                CollectionSettings(day, day, 5, Path(directory), keywords=("监控",), model=None),
+                sources=(SOURCE_BUILDERS[SOURCE](day, day, 5),),
+                report=messages.append,
+            )
+
+            playwright.chromium.launch.assert_called_once_with(
+                executable_path=chrome, headless=False, timeout=ccgp.BROWSER_TIMEOUT_MS,
+            )
+            browser.new_page.assert_called_once_with()
+            browser.close.assert_called_once_with()
+            page.content.assert_called_once_with()
+            requested_pages = [parse_qs(urlsplit(call.args[0]).query)["page_index"][0] for call in page.goto.call_args_list]
+            self.assertEqual(requested_pages, ["1", "2"])
+            self.assertEqual(result.row_count, 1)
+            self.assertEqual(result.status, CollectionStatus.PARTIAL)
+            self.assertTrue(any("HTTP 429" in message and "已完成 1 页" in message for message in messages))
+
+    def test_desktop_source_reports_missing_chrome_before_launch(self) -> None:
+        day = date(2026, 12, 8)
+        with (
+            TemporaryDirectory() as directory,
+            patch.object(ccgp, "browser_executable", return_value=Path(directory) / "chrome.exe"),
+            patch("playwright.sync_api.sync_playwright") as start_playwright,
+        ):
+            with self.assertRaisesRegex(SiteError, r"找不到 Chrome for Testing.*chrome\.exe"):
+                list(SOURCE_BUILDERS[SOURCE](day, day, 1).read())
+            start_playwright.assert_not_called()
+
     def test_collects_full_text_search_pages_and_exports_matching_titles(self) -> None:
         start, end = date(2026, 12, 7), date(2026, 12, 8)
         first = f"{DETAILS}/zbgg/t1.htm"

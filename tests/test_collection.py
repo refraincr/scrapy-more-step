@@ -1,13 +1,17 @@
+from collections.abc import Generator
 from contextlib import closing
 from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from unittest import TestCase
 
 from openpyxl import load_workbook
 
-from procurement_collector.collection import CollectionSettings, run_collection
-from procurement_collector.keywords import load_keywords, save_keywords
+from procurement_collector.collection import CollectionSettings, CollectionStatus, run_collection
+from procurement_collector.heimao import SOURCE
+from procurement_collector.keywords import KeywordSettings, load_keyword_settings, save_keyword_settings, save_keywords
+from procurement_collector.sources import CollectionSource, SiteError, SourceEvent
 
 
 SEARCH = "https://www.hmjtztb.com/search.jspx?q=%E6%99%AF%E5%BE%B7%E9%95%87"
@@ -125,9 +129,37 @@ class CollectionTest(TestCase):
                 fetch=pages.__getitem__,
             )
             self.assertFalse(result.complete)
+            self.assertEqual(result.failed_sources, (SOURCE,))
             self.assertEqual(result.row_count, 1)
             self.assertTrue(result.workbook.is_file())
         self.assertTrue(any("发布时间" in message for message in messages))
+
+    def test_interruption_keeps_failures_already_reported_by_sources(self) -> None:
+        stop = Event()
+        published = date(2026, 12, 8)
+
+        def read_malformed_records() -> Generator[SourceEvent, None, None]:
+            yield SiteError("公告缺少标题")
+            yield SiteError("公告缺少发布时间")
+
+        def read_interrupted() -> Generator[SourceEvent, None, None]:
+            stop.set()
+            yield from ()
+
+        sources = (
+            CollectionSource("已出错的站点", read_malformed_records),
+            CollectionSource("被中断的站点", read_interrupted),
+        )
+        with TemporaryDirectory() as directory:
+            result = run_collection(
+                CollectionSettings(published, published, 1, Path(directory), model=None),
+                report=lambda _message: None,
+                sources=sources,
+                stop=stop,
+            )
+            self.assertTrue(result.workbook.is_file())
+        self.assertEqual(result.status, CollectionStatus.INTERRUPTED)
+        self.assertEqual(result.failed_sources, ("已出错的站点",))
 
     def test_saved_keyword_edits_change_excel_for_the_same_search_results(self) -> None:
         titles = ("机房改造采购公告", "电子围栏采购公告", "AI采购公告", "AI评估公告")
@@ -145,11 +177,13 @@ class CollectionTest(TestCase):
         messages: list[str] = []
         with TemporaryDirectory() as directory:
             output = Path(directory) / "exports"
-            settings_file = Path(directory) / "settings" / "keywords.txt"
+            settings_file = Path(directory) / "settings" / "keywords.json"
 
             def collect_titles() -> list[object]:
+                settings = load_keyword_settings(settings_file)
                 result = run_collection(
-                    CollectionSettings(published, published, 1, output, keywords=load_keywords(settings_file), model=None),
+                    CollectionSettings(published, published, 1, output, keywords=settings.included,
+                                       excluded_phrases=settings.excluded_phrases, model=None),
                     report=messages.append,
                     fetch=pages.__getitem__,
                 )
@@ -157,16 +191,50 @@ class CollectionTest(TestCase):
                 with closing(load_workbook(result.workbook)) as workbook:
                     return [cell.value for cell in workbook["采集结果"]["A"][1:]]
 
-            defaults = load_keywords(settings_file)
+            settings = load_keyword_settings(settings_file)
+            defaults = settings.included
             self.assertIn("机房", defaults)
             self.assertIn("AI", defaults)
+            self.assertEqual(settings.excluded_phrases, ())
             self.assertEqual(collect_titles(), ["机房改造采购公告", "AI采购公告", "AI评估公告"])
 
             edited = ["ai采购" if word == "AI" else word for word in defaults if word != "机房"]
             edited.append("电子围栏")
-            save_keywords(settings_file, "\n".join(edited))
-            self.assertEqual(load_keywords(settings_file), tuple(edited))
+            legacy_file = settings_file.with_suffix(".txt")
+            save_keywords(legacy_file, "\n".join(edited))
+            self.assertEqual(load_keyword_settings(settings_file), KeywordSettings(tuple(edited)))
             self.assertEqual(collect_titles(), ["电子围栏采购公告", "AI采购公告"])
 
-            save_keywords(settings_file, "")
+            save_keywords(legacy_file, "")
             self.assertEqual(collect_titles(), [])
+
+            saved = KeywordSettings(tuple(edited), ("AI采购",))
+            save_keyword_settings(settings_file, saved)
+            self.assertEqual(load_keyword_settings(settings_file), saved)
+            self.assertEqual(collect_titles(), ["电子围栏采购公告"])
+
+            save_keyword_settings(settings_file, KeywordSettings(()))
+            self.assertEqual(collect_titles(), [])
+
+    def test_excluded_phrases_ignore_only_fully_contained_keyword_hits(self) -> None:
+        excluded = ("教室设备采购", "教室设备评估", "AI课程", "甲乙甲")
+        skipped = ("教室设备采购公告", "教室设备采购及教室设备评估公告", "ai课程公告", "甲乙甲乙甲公告")
+        kept = ("教室设备采购及监控公告", "教室设备采购及设备维保公告", "教室设备采购意向", "AI课程及AI应用公告")
+        search = search_page("".join(
+            listing(f"/fwcggg/{number}.jhtml", title, "2026-12-07", "采购公告")
+            for number, title in enumerate(skipped + kept, start=100)
+        ))
+
+        published = date(2026, 12, 7)
+        with TemporaryDirectory() as directory:
+            result = run_collection(
+                CollectionSettings(published, published, 1, Path(directory), keywords=(
+                    "设备", "监控", "采购意向", "ai", "乙甲",
+                ), excluded_phrases=excluded, model=None),
+                report=lambda message: None,
+                fetch={SEARCH: search}.__getitem__,
+            )
+            self.assertTrue(result.complete)
+            self.assertEqual(result.row_count, len(kept))
+            with closing(load_workbook(result.workbook)) as workbook:
+                self.assertEqual([cell.value for cell in workbook["采集结果"]["A"][1:]], list(kept))
