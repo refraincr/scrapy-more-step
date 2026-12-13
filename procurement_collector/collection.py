@@ -178,7 +178,13 @@ def run_collection(
     else:
         output = initial_workbook
         try:
-            row_count = append_initial_notices(output, rows)
+            if rows:
+                row_count = append_initial_notices(output, rows)
+        except PermissionError as error:
+            raise RuntimeError(
+                f"无法保存初筛工作簿「{output.name}」 · 请关闭可能占用该文件的程序，"
+                f"并检查文件和目录的写入权限后重试。 · {error}"
+            ) from error
         except Exception as error:
             raise RuntimeError(f"无法保存初筛工作簿「{output.name}」 · {error}") from error
     if reviews:
@@ -195,7 +201,8 @@ def run_collection(
     if initial_workbook is None:
         report(f"已导出 {row_count} 条结果（{status}） · {output}")
     else:
-        report(f"已追加 {row_count} 条初筛结果 · {output}")
+        prefix = "采集未完成 · " if collection_status is CollectionStatus.PARTIAL else ""
+        report(f"{prefix}已追加 {row_count} 条初筛结果 · {output}")
     return CollectionResult(output, row_count, collection_status, batch_id)
 
 

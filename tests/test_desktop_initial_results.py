@@ -2,7 +2,7 @@ import json
 import sys
 import tkinter as tk
 from collections.abc import Generator, Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -66,9 +66,37 @@ class DesktopInitialResultsTest(TestCase):
     def test_resume_merges_the_selected_batch_from_a_high_page(self) -> None:
         for limit, last in ((2, False), (100, True)):
             with self.subTest(limit=limit, last=last):
-                self._resume_from_high_page(limit, last)
+                log = self._resume_from_high_page(
+                    limit, last, expected=(INTENT, "机房缺链接", "机房缺链接", "机房新公告"),
+                )
+                self.assertIn("追加 4 条", log)
 
-    def _resume_from_high_page(self, max_pages: int, last: bool) -> None:
+    def test_resume_validates_pages_before_starting(self) -> None:
+        self._resume_from_high_page(failure="invalid")
+
+    def test_resume_cannot_reach_or_confirm_start_page(self) -> None:
+        for failure, reason in (("missing", "查询结果没有"), ("unconfirmed", "仍显示首页")):
+            with self.subTest(failure=failure):
+                log = self._resume_from_high_page(failure=failure)
+                self.assertIn("采集未完成", log)
+                self.assertIn("第 587 页", log)
+                self.assertIn(reason, log)
+
+    def test_resume_keeps_matches_before_later_page_failure(self) -> None:
+        log = self._resume_from_high_page(failure="read", expected=(INTENT, "机房缺链接"))
+        self.assertIn("采集未完成", log)
+        self.assertIn("第 588 页 · 已完成 1 页 · 浏览器读取中断", log)
+        self.assertIn("追加 2 条", log)
+
+    def test_resume_locked_workbook_stays_readable(self) -> None:
+        log = self._resume_from_high_page(failure="locked")
+        self.assertIn("无法保存初筛工作簿", log)
+        self.assertIn("占用", log)
+        self.assertNotIn("已追加", log)
+
+    def _resume_from_high_page(
+        self, max_pages: int = 2, last: bool = False, *, failure: str = "", expected: tuple[str, ...] = (),
+    ) -> str:
         start = date(2026, 12, 1)
         next_link = INTENT_LINK.replace("836661f4", "cdc055c3")
         other_link = INTENT_LINK.replace("836661f4", "deadbeef")
@@ -98,7 +126,17 @@ class DesktopInitialResultsTest(TestCase):
                 ], "last": last},
                 "open 1": {},
             }
-            yield replies.__getitem__
+            if failure == "missing":
+                replies["read 1"]["last"] = True
+            if failure == "unconfirmed":
+                replies["read 587"] = {"waiting": "仍显示首页"}
+
+            def request(command: str) -> ReaderReply:
+                if failure == "read" and command == "read 588":
+                    raise SiteError("浏览器读取中断")
+                return replies[command]
+
+            yield request
 
         with (
             TemporaryDirectory() as directory,
@@ -114,6 +152,7 @@ class DesktopInitialResultsTest(TestCase):
                 CollectionSource("另一公告来源", lambda: (notice for notice in (foreign,))),
             ])
             other_batch = run_collection(settings, report=lambda _: None, initial_only=True, sources=[])
+            original_contents = original.workbook.read_bytes()
             other_contents = other_batch.workbook.read_bytes()
             root = tk.Tk()
             try:
@@ -144,25 +183,46 @@ class DesktopInitialResultsTest(TestCase):
                 limit.set(str(max_pages))
                 (confirm,) = [widget for widget in widgets
                               if isinstance(widget, ttk.Button) and widget.cget("text") == "开始补采"]
-                confirm.invoke()
-                deadline = monotonic() + 5
-                while window.start_button.instate(["disabled"]) and monotonic() < deadline:
-                    root.update()
-                    sleep(0.01)
+                if failure == "invalid":
+                    for field, value in ((first, "0"), (limit, "-1"), (first, "1.5")):
+                        first.set("587")
+                        limit.set("2")
+                        field.set(value)
+                        with patch("tkinter.messagebox.showerror") as error:
+                            confirm.invoke()
+                        messages = [str(w.cget("text")) for w in controls(dialog) if isinstance(w, ttk.Label)]
+                        self.assertIn("必须是正整数", str(error.call_args) + "".join(messages))
+                        self.assertTrue(dialog.winfo_exists())
+                    self.assertEqual(original.workbook.read_bytes(), original_contents)
+                    return ""
+
+                with (
+                    original.workbook.open("rb") if failure == "locked" else nullcontext(),
+                    patch.object(jiangxi_procurement, "WAIT_SECONDS", 0),
+                ):
+                    confirm.invoke()
+                    deadline = monotonic() + 5
+                    while window.start_button.instate(["disabled"]) and monotonic() < deadline:
+                        root.update()
+                        sleep(0.01)
                 log = window.log.get("1.0", "end")
-                self.assertEqual(window.status.get(), "完成", log)
-                self.assertIn("追加 4 条", log)
                 self.assertEqual(window.result, original.workbook)
                 self.assertEqual(set(path.glob("*.xlsx")), {original.workbook, other_batch.workbook})
                 self.assertEqual(other_batch.workbook.read_bytes(), other_contents)
                 with closing(load_workbook(original.workbook)) as workbook:
                     rows = list(workbook["初筛结果"].values)
-                self.assertEqual([record[0] for record in rows[1:]], [
-                    old.title, foreign.title, INTENT, "机房缺链接", "机房缺链接", "机房新公告",
-                ])
+                titles = [record[0] for record in rows[1:]]
+                self.assertEqual(titles, [old.title, foreign.title, *expected], log)
                 self.assertEqual(rows[2][2], "另一公告来源")
-                self.assertEqual(rows[3][4], INTENT_LINK)
-                self.assertEqual([record[4] for record in rows[4:6]], [None, None])
+                if expected:
+                    self.assertEqual(rows[3][4], INTENT_LINK)
+                    self.assertIsNone(rows[4][4])
+                else:
+                    self.assertEqual(original.workbook.read_bytes(), original_contents)
+                if not failure:
+                    self.assertEqual(window.status.get(), "完成", log)
+                    self.assertIsNone(rows[5][4])
+                return log
             finally:
                 root.destroy()
 
