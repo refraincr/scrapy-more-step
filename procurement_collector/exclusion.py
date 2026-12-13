@@ -27,7 +27,7 @@ class ExclusionResult:
     excluded_workbook: Path
     refined_workbook: Path
     interrupted: bool = False
-    before_resume: bool = False
+    before_resume: bool | None = False
 
 
 _INITIAL_FILENAME = compile(rf"{escape(COLLECTION_FILENAME_PREFIX)}({WORKBOOK_ID_PATTERN})"
@@ -58,7 +58,10 @@ def saved_exclusion_rounds(initial_workbook: Path) -> dict[str, ExclusionResult]
             excluded = refined.with_name(f"{batch}-{match[1]}{_EXCLUDED_SUFFIX}")
             if excluded.is_file():
                 # Legacy pairs have no revision and predate the first successful append.
-                prior = revision is not None and saved_revision(refined) != revision
+                round_revision = saved_revision(refined) if revision else revision
+                if revision and round_revision is None:
+                    round_revision = saved_revision(excluded)
+                prior = None if round_revision is None else round_revision != revision
                 rounds[match[1]] = ExclusionResult(excluded, refined, before_resume=prior)
     return dict(sorted(rounds.items(), key=lambda item: _run_sort_key(item[0], item[1].refined_workbook), reverse=True))
 

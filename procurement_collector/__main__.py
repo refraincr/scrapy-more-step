@@ -192,7 +192,9 @@ class CollectorWindow(ttk.Frame):
                 self._log(f"无法读取排除轮次：{error}")
         labels = {run_id: run_id for run_id in self.rounds}
         for run_id, result in self.rounds.items():
-            if result.before_resume:
+            if result.before_resume is None:
+                labels[run_id] += "（版本读取失败）"
+            elif result.before_resume:
                 labels[run_id] += "（补采前生成）"
         self.round_labels = {label: run_id for run_id, label in labels.items()}
         self.round_selector.configure(values=tuple(self.round_labels))

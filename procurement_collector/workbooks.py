@@ -62,13 +62,15 @@ _REVISION = "ProcurementInitialRevision"
 
 
 def saved_revision(path: Path) -> str | None:
-    """Read only the custom properties when listing rounds, without loading sheets."""
+    """Read just the custom properties. Empty means legacy, None means unreadable."""
     try:
         with ZipFile(path) as archive:
             properties = fromstring(archive.read("docProps/custom.xml"))
-    except (KeyError, BadZipFile, ParseError, OSError):
+    except KeyError:
+        return ""
+    except (BadZipFile, ParseError, OSError):
         return None
-    return next((prop.findtext("{*}lpwstr") for prop in properties if prop.get("name") == _REVISION), None)
+    return next((prop.findtext("{*}lpwstr") for prop in properties if prop.get("name") == _REVISION), "")
 
 
 def _properties(workbook: Workbook) -> CustomPropertyList[str]:

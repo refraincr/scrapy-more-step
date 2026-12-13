@@ -103,6 +103,9 @@ class DesktopInitialResultsTest(TestCase):
             launch.assert_called_once()
             return Path(launch.call_args.args[0])
 
+        def opened_round() -> tuple[Path, Path]:
+            return opened(window.open_excluded_button), opened(window.open_refined_button)
+
         response = {"choices": [{"message": {"content": json.dumps({"decision": "保留"})}}]}
         with (
             TemporaryDirectory() as directory,
@@ -130,24 +133,32 @@ class DesktopInitialResultsTest(TestCase):
                     if not restart:
                         window.exclude_button.invoke()
                         wait()
-                        old = opened(window.open_excluded_button), opened(window.open_refined_button)
+                        old = opened_round()
                         self.assertNotIn("补采前生成", window.round_selector.get())
                         resume()
                         self.assertIn("补采前生成", window.round_selector.get())
                         window.exclude_button.invoke()
                         wait()
-                        new = opened(window.open_excluded_button), opened(window.open_refined_button)
+                        new = opened_round()
                         self.assertNotEqual(old, new)
                         with closing(load_workbook(new[1])) as book:
                             self.assertEqual([r[0] for r in list(book["精筛结果"].values)[1:]],
                                              [MATCH.title, "新机房公告"])
                         resume()  # Only the same link, so the latest round is still current.
                     self.assertNotIn("补采前生成", window.round_selector.get())
-                    self.assertEqual((opened(window.open_excluded_button), opened(window.open_refined_button)), new)
+                    self.assertEqual(opened_round(), new)
                     window.round_selector.current(1)
                     window.round_selector.event_generate("<<ComboboxSelected>>")
                     self.assertIn("补采前生成", window.round_selector.get())
-                    self.assertEqual((opened(window.open_excluded_button), opened(window.open_refined_button)), old)
+                    self.assertEqual(opened_round(), old)
+                    if restart:
+                        # An unreadable pair must not be mistaken for an unversioned legacy round.
+                        for book_path in new:
+                            book_path.rename(book_path.with_suffix(".backup"))
+                            book_path.write_bytes(b"invalid workbook")
+                        window.output_directory.set(directory)
+                        self.assertIn("版本读取失败", window.round_selector.get())
+                        self.assertEqual(opened_round(), new)
                 finally:
                     root.destroy()
 
