@@ -252,6 +252,11 @@ internal sealed partial class SunshineReader
                 return Wait("查询结果栏尚未显示所选结束日期");
             if (result.Page != number)
                 return Wait("等待公告列表切换到第 " + number + " 页");
+            // The summary can refresh before the old list is replaced.
+            if (loaded == null && result.SameRows(beforeSearch) && result.Rows.Any(row =>
+                row.day.Length > 0 && (string.CompareOrdinal(row.day, start.Substring(0, 10)) < 0
+                    || string.CompareOrdinal(row.day, end.Substring(0, 10)) > 0)))
+                return Wait("查询前的公告列表仍包含发布日期范围外的记录");
             if (loaded == null && result.SameResult(beforeSearch)
                 && (initialResult == null || result.SameResult(initialResult)))
                 return Wait("站点仍显示提交查询前的公告列表");

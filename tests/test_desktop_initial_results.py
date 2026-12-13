@@ -64,6 +64,11 @@ class InitialResultsTest(TestCase):
 @skipUnless(sys.platform == "win32", "Windows Tk desktop")
 class DesktopInitialResultsTest(TestCase):
     def test_resume_merges_the_selected_batch_from_a_high_page(self) -> None:
+        for limit, last in ((2, False), (100, True)):
+            with self.subTest(limit=limit, last=last):
+                self._resume_from_high_page(limit, last)
+
+    def _resume_from_high_page(self, max_pages: int, last: bool) -> None:
         start = date(2026, 12, 1)
         next_link = INTENT_LINK.replace("836661f4", "cdc055c3")
         other_link = INTENT_LINK.replace("836661f4", "deadbeef")
@@ -90,7 +95,7 @@ class DesktopInitialResultsTest(TestCase):
                 "next 588": {},
                 "read 588": {"rows": [
                     row("机房同轮重复", INTENT_LINK), row("机房缺链接", identity="缺链接二"), row("机房新公告", other_link),
-                ], "last": False},
+                ], "last": last},
                 "open 1": {},
             }
             yield replies.__getitem__
@@ -136,7 +141,7 @@ class DesktopInitialResultsTest(TestCase):
                     self.assertIn(text, confirmation)
                 first, limit = [widget for widget in widgets if isinstance(widget, ttk.Spinbox)]
                 first.set("587")
-                limit.set("2")
+                limit.set(str(max_pages))
                 (confirm,) = [widget for widget in widgets
                               if isinstance(widget, ttk.Button) and widget.cget("text") == "开始补采"]
                 confirm.invoke()
@@ -147,6 +152,7 @@ class DesktopInitialResultsTest(TestCase):
                 log = window.log.get("1.0", "end")
                 self.assertEqual(window.status.get(), "完成", log)
                 self.assertIn("追加 4 条", log)
+                self.assertEqual(window.result, original.workbook)
                 self.assertEqual(set(path.glob("*.xlsx")), {original.workbook, other_batch.workbook})
                 self.assertEqual(other_batch.workbook.read_bytes(), other_contents)
                 with closing(load_workbook(original.workbook)) as workbook:
